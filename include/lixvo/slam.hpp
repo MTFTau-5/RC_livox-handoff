@@ -1,0 +1,143 @@
+#pragma once
+#include "core.hpp"
+#include "scan_context.hpp"
+#include <array>
+#include <string>
+#include <unordered_map>
+
+namespace lixvo {
+using Bits = uint64_t;
+struct Key {
+  Vec p;
+  Bits bits;
+  double score;
+  int cell;
+};
+struct Triangle {
+  std::array<int, 3> id;
+  std::array<double, 3> length; // opposite each vertex
+  double quality;
+};
+struct Features {
+  std::array<float, 12 * 48> polar{};
+  std::array<float, 24 * 24> cart{};
+  sc::Descriptor context;
+  std::vector<Key> keys;
+  std::vector<Triangle> triangles;
+};
+struct Config {
+  int keys = 80, neighbors = 10, triangles = 240, candidates = 5, capacity = 5000;
+  bool roi = true, loops = true;
+  double keyDistance = .45, keyTurn = .35, minDice = .60, minOverlap = .45;
+  Time exclusion = 8 * second;
+  bool legacy = false;
+  sc::Settings context;
+  int btcPlanes = 5, btcSummary = 6;
+  double btcResolution = .20, btcNms = .35;
+};
+inline const char *vocabularyTag(const Config &c) {
+  return c.legacy ? "LIXVO1-r4z16" : "LIXVO2-BTC-z50";
+}
+double dice(Bits, Bits);
+Features legacyExtract(const Submap &, const Config &);
+Features extract(const Submap &, const Config &);
+double legacyContextScore(const Features &, const Features &);
+struct Match {
+  Pose z;
+  int inliers;
+  double overlap, rms;
+};
+std::optional<Match> verify(const Features &target, const Cloud &a, const Features &query,
+                            const Cloud &b, const Config &, std::optional<Pose> initial = {});
+using Vocabulary = std::vector<Bits>;
+Vocabulary train(const std::vector<Bits> &, size_t count);
+struct Node {
+  int session;
+  Submap map;
+  Features features;
+  Pose global;
+};
+struct Edge {
+  int i, j; // i=-1 for priors
+  Pose z;
+  double rotation, position;
+  bool loop = false, active = true;
+  // Sequential odometry always joins adjacent nodes. Local ICP skips at least one.
+  bool localRegistration() const { return !loop && i >= 0 && j > i + 1; }
+};
+class Graph {
+  struct Impl;
+  std::unique_ptr<Impl> impl;
+
+public:
+  Graph();
+  ~Graph();
+  void update(std::vector<Node> &, std::vector<Edge> &, bool rebuild = false);
+};
+struct Observation {
+  int owner;
+  Time t;
+  Pose relative;
+  std::array<Vec, 3> points;
+};
+struct Track {
+  int node, triangle;
+  std::vector<Observation> observations;
+  double quality;
+};
+struct Snapshot {
+  std::vector<Node> nodes;
+  std::vector<Edge> edges;
+  std::vector<Track> stable;
+  Vocabulary vocab;
+  Config config;
+  WindowConfig windows;
+  uint64_t version = 0;
+  void save(const std::string &) const;
+  static Snapshot load(const std::string &);
+  Cloud fused(double voxel = .07) const;
+};
+// Session-only. A cold start may have no relationship to the map yet.
+struct Relocalization {
+  std::optional<Pose> mapFromOdom;
+  double radius = 1.5, yawTolerance = M_PI / 4;
+};
+// Evidence for exporting a reusable survey, independent of local ICP constraints.
+struct MappingProgress {
+  double distance = 0;
+  size_t localEdges = 0, revisits = 0;
+  bool ready = false;
+  void observe(const Snapshot &, const Pose &predicted, const std::optional<Pose> &innovation);
+
+private:
+  std::optional<int> firstRevisit;
+};
+class Slam {
+  Snapshot data;
+  Relocalization relocation;
+  std::optional<MappingProgress> progress;
+  Graph graph;
+  int session = 0, first = 0;
+  bool localized = true;
+  struct Pending {
+    Time t;
+    Pose correction;
+  };
+  std::optional<Time> lastWindow;
+  std::optional<Pending> pending;
+  std::vector<std::unordered_map<int, double>> index;
+  std::vector<std::pair<double, int>> retrieve(const Features &, Time, const std::optional<Pose> &) const;
+  void maintain(const Submap &, const Features &);
+  void reindex();
+  void prune();
+
+public:
+  explicit Slam(Config c = {}, Vocabulary v = {}, WindowConfig w = {}, bool onlineMapping = false);
+  explicit Slam(Snapshot old, Relocalization = {});
+  bool process(Submap);
+  std::optional<Pose> correction() const;
+  const Snapshot &snapshot() const { return data; }
+  const std::optional<MappingProgress> &mappingProgress() const { return progress; }
+  bool removeLoop(size_t edge);
+};
+} // namespace lixvo

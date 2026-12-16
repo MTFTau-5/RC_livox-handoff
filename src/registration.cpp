@@ -1,0 +1,305 @@
+#include "lixvo/slam.hpp"
+#include <Eigen/Eigenvalues>
+#include <algorithm>
+#include <map>
+#include <set>
+
+namespace lixvo {
+namespace {
+using Pair = std::pair<int, int>;
+struct Hypothesis {
+  std::array<Pair, 3> pairs;
+  double cost;
+};
+std::vector<Hypothesis> hypotheses(const Features &a, const Features &b, double threshold) {
+  std::vector<Hypothesis> out;
+  for (auto &t : a.triangles)
+    for (auto &q : b.triangles) {
+      std::array<int, 3> perm{0, 1, 2};
+      do {
+        Hypothesis h{};
+        bool ok = true;
+        for (int k = 0; k < 3; k++) {
+          double err = std::abs(t.length[k] - q.length[perm[k]]);
+          if (err > .16) {
+            ok = false;
+            break;
+          }
+          auto [i, j] = h.pairs[k] = Pair{t.id[k], q.id[perm[k]]};
+          double s = dice(a.keys[i].bits, b.keys[j].bits);
+          if (s < threshold) {
+            ok = false;
+            break;
+          }
+          h.cost += err + .2 * (1 - s);
+        }
+        if (ok)
+          out.push_back(h);
+      } while (std::next_permutation(perm.begin(), perm.end()));
+    }
+  size_t n = std::min<size_t>(160, out.size());
+  std::partial_sort(out.begin(), out.begin() + n, out.end(),
+                    [](auto &l, auto &r) { return l.cost < r.cost; });
+  out.resize(n);
+  return out;
+}
+Pose fit(const Features &a, const Features &b, const std::vector<Pair> &pairs) {
+  Vec ca = Vec::Zero(), cb = Vec::Zero();
+  for (auto [i, j] : pairs) {
+    ca += a.keys[i].p;
+    cb += b.keys[j].p;
+  }
+  ca /= pairs.size();
+  cb /= pairs.size();
+  Mat h = Mat::Zero();
+  for (auto [i, j] : pairs)
+    h += (a.keys[i].p - ca) * (b.keys[j].p - cb).transpose();
+  Eigen::JacobiSVD<Mat> svd(h, Eigen::ComputeFullU | Eigen::ComputeFullV);
+  Mat u = svd.matrixU(), vt = svd.matrixV().transpose();
+  if ((u * vt).determinant() < 0)
+    u.col(2) *= -1;
+  Pose z = Pose::Identity();
+  z.linear() = u * vt;
+  z.translation() = ca - z.linear() * cb;
+  return z;
+}
+struct Plane {
+  int n = 0;
+  Vec mean = Vec::Zero(), normal = Vec::Zero();
+  Mat sum = Mat::Zero();
+};
+using Grid = std::unordered_map<int64_t, Plane>;
+constexpr double cell = .38;
+int64_t key(const Vec &p) {
+  return int64_t(std::floor(p.x() / cell)) * 10000000000LL + int64_t(std::floor(p.y() / cell)) * 100000 +
+         int64_t(std::floor(p.z() / cell));
+}
+Grid planes(const Cloud &cloud) {
+  Grid grid;
+  for (auto &p : cloud) {
+    auto &c = grid[key(p)];
+    ++c.n;
+    c.mean += p;
+    c.sum += p * p.transpose();
+  }
+  for (auto &[id, c] : grid) {
+    c.mean /= c.n;
+    if (c.n < 6)
+      continue;
+    Eigen::SelfAdjointEigenSolver<Mat> ev(c.sum / c.n - c.mean * c.mean.transpose());
+    const auto &v = ev.eigenvalues();
+    if (v[1] > .0006 && v[0] < .12 * v[1])
+      c.normal = ev.eigenvectors().col(0);
+  }
+  return grid;
+}
+// A square room can align the walls perfectly at the wrong yaw. Reproject both
+// clouds into the target's frame and check heights only in jointly visible CC bins.
+bool contradicts(const sc::Image &target, const Cloud &source, const Pose &z, sc::Settings settings) {
+  Cloud placed;
+  placed.reserve(source.size());
+  for (auto &p : source)
+    placed.push_back(z * p);
+  auto query = sc::cartesianView(placed, settings);
+  int shared = 0, disagree = 0;
+  for (size_t i = 0; i < target.bins.size(); i++) {
+    if (!target.bins[i] || !query.bins[i])
+      continue;
+    ++shared;
+    if (std::abs(target.bins[i] - query.bins[i]) > .60)
+      ++disagree;
+  }
+  return shared >= 20 && disagree > .30 * shared;
+}
+std::optional<Match> refine(Pose z, int count, const Grid &grid, const Cloud &sample, double overlap) {
+  if (sample.size() < 60)
+    return {};
+  // In a floor-dominated scan, a large overlap can come from the floor alone.
+  // Require the rest of the scene to support the same pose independently.
+  std::vector<double> heights;
+  heights.reserve(sample.size());
+  for (const auto &q : sample)
+    heights.push_back(q.z());
+  auto middle = heights.begin() + heights.size() / 2;
+  std::nth_element(heights.begin(), middle, heights.end());
+  const double medianZ = *middle;
+  const auto outside = std::count_if(heights.begin(), heights.end(),
+                                     [&](double h) { return std::abs(h - medianZ) > .12; });
+  const Pose initial = z;
+  for (int iter = 0; iter <= 10; iter++) {
+    Eigen::Matrix<double, 6, 6> h = Eigen::Matrix<double, 6, 6>::Zero();
+    Eigen::Matrix<double, 6, 1> g = Eigen::Matrix<double, 6, 1>::Zero();
+    int n = 0, outsideMatches = 0;
+    double sse = 0;
+    for (auto &q : sample) {
+      Vec p = z * q;
+      auto base = key(p);
+      const Plane *nearest = nullptr;
+      double best = .35 * .35;
+      for (int i = -1; i <= 1; i++)
+        for (int j = -1; j <= 1; j++)
+          for (int k = -1; k <= 1; k++) {
+            auto it = grid.find(base + 10000000000LL * i + 100000 * j + k);
+            if (it == grid.end() || it->second.normal.isZero())
+              continue;
+            double d = (it->second.mean - p).squaredNorm();
+            if (d < best) {
+              nearest = &it->second;
+              best = d;
+            }
+          }
+      if (!nearest)
+        continue;
+      const Vec &normal = nearest->normal;
+      double r = normal.dot(p - nearest->mean);
+      if (std::abs(r) > (iter < 3 ? .22 : .10))
+        continue;
+      Eigen::Matrix<double, 6, 1> jac;
+      jac << p.cross(normal), normal;
+      double w = .04 / std::max(.04, std::abs(r));
+      h.noalias() += w * jac * jac.transpose();
+      g += w * r * jac;
+      sse += r * r;
+      ++n;
+      if (iter == 10 && std::abs(q.z() - medianZ) > .12)
+        ++outsideMatches;
+    }
+    if (n < 60 || n < overlap * sample.size())
+      return {};
+    // Scale rotation columns to metres at a 3 m lever arm before rank testing.
+    Eigen::MatrixXd scaled = h;
+    scaled.topRows(3) /= 3;
+    scaled.leftCols(3) /= 3;
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(scaled, Eigen::EigenvaluesOnly);
+    if (eig.eigenvalues()[0] < .001 * eig.eigenvalues()[5])
+      return {};
+    if (iter == 10) {
+      if (outside * 2 < int(sample.size()) && outsideMatches < overlap * outside)
+        return {};
+      double rms = std::sqrt(sse / n);
+      Pose delta = initial.inverse() * z;
+      if (rms > .045 || angle(delta) > .18 || delta.translation().norm() > .35)
+        return {};
+      return Match{z, count, double(n) / sample.size(), rms};
+    }
+    Eigen::Matrix<double, 6, 1> d = -h.ldlt().solve(g);
+    if (!d.allFinite() || d.norm() > .5)
+      return {};
+    z.prerotate(expSO3(d.head<3>()));
+    z.pretranslate(d.tail<3>());
+    if (d.norm() < 1e-5 && iter >= 3)
+      iter = 9;
+  }
+  return {};
+}
+} // namespace
+std::optional<Match> verify(const Features &a, const Cloud &target, const Features &b,
+                            const Cloud &source, const Config &cfg, std::optional<Pose> initial) {
+  auto all = hypotheses(a, b, cfg.minDice);
+  struct Consensus {
+    Pose z;
+    int count;
+    double error;
+  };
+  std::vector<Consensus> solutions;
+  for (auto &h : all) {
+    Pose z = fit(a, b, {h.pairs.begin(), h.pairs.end()});
+    std::set<int> left, right;
+    std::vector<Pair> in;
+    double err = 0;
+    for (auto &other : all) {
+      double e = 0;
+      for (auto [i, j] : other.pairs)
+        e = std::max(e, (a.keys[i].p - z * b.keys[j].p).norm());
+      if (e > .20)
+        continue;
+      for (auto [i, j] : other.pairs)
+        if (!left.count(i) && !right.count(j)) {
+          left.insert(i);
+          right.insert(j);
+          in.emplace_back(i, j);
+          err += e;
+        }
+    }
+    // Require at least two triangles to agree before extending the consensus
+    // with independent native corners discarded by the triangle budget.
+    if (in.size() < 4)
+      continue;
+    z = fit(a, b, in);
+    for (int j = 0; j < int(b.keys.size()); j++) {
+      if (right.count(j))
+        continue;
+      Vec p = z * b.keys[j].p;
+      double nearest = .18 * .18;
+      int match = -1;
+      for (int i = 0; i < int(a.keys.size()); i++) {
+        double d = (a.keys[i].p - p).squaredNorm();
+        if (d < nearest && !left.count(i) && dice(a.keys[i].bits, b.keys[j].bits) >= cfg.minDice) {
+          nearest = d;
+          match = i;
+        }
+      }
+      if (match >= 0) {
+        left.insert(match);
+        in.emplace_back(match, j);
+        err += std::sqrt(nearest);
+      }
+    }
+    if (in.size() < 6 || in.size() < .12 * std::min(a.keys.size(), b.keys.size()))
+      continue;
+    Mat scatter = Mat::Zero();
+    Vec center = Vec::Zero();
+    for (auto [i, j] : in)
+      center += a.keys[i].p;
+    center /= in.size();
+    for (auto [i, j] : in) {
+      Vec p = a.keys[i].p - center;
+      scatter += p * p.transpose();
+    }
+    if (Eigen::SelfAdjointEigenSolver<Mat>(scatter).eigenvalues()[1] < .1 * in.size())
+      continue;
+    solutions.push_back({fit(a, b, in), int(in.size()), err});
+  }
+  std::sort(solutions.begin(), solutions.end(),
+            [](auto &l, auto &r) { return l.count != r.count ? l.count > r.count : l.error < r.error; });
+  // Odometry gives another starting point for ICP, never a measured match.
+  // A zero count records that no BTC correspondences supported this seed.
+  if (initial)
+    solutions.push_back({*initial, 0, 0});
+  // Repeated walls can give a second pose with a small plane residual. Compare
+  // distinct basins using the fraction of all sampled points explained by each.
+  if (solutions.empty())
+    return {};
+  auto grid = planes(target);
+  auto sample = downsample(source, .14);
+  std::optional<sc::Image> heights;
+  if (!cfg.legacy)
+    heights = sc::cartesianView(target, cfg.context);
+  std::optional<Match> best;
+  double top = 0, secondBest = 0;
+  std::vector<Pose> tried;
+  for (auto &solution : solutions) {
+    if (tried.size() >= 3 && solution.count)
+      continue;
+    if (std::any_of(tried.begin(), tried.end(), [&](const Pose &other) {
+          Pose d = other.inverse() * solution.z;
+          return d.translation().norm() < .3 && angle(d) < .12;
+        }))
+      continue;
+    tried.push_back(solution.z);
+    auto result = refine(solution.z, solution.count, grid, sample, cfg.minOverlap);
+    if (!result || (heights && contradicts(*heights, source, result->z, cfg.context)))
+      continue;
+    double score = result->overlap / (1 + result->rms * 3);
+    if (score > top) {
+      secondBest = top;
+      top = score;
+      best = result;
+    } else
+      secondBest = std::max(secondBest, score);
+  }
+  if (secondBest > .96 * top)
+    return {};
+  return best;
+}
+} // namespace lixvo

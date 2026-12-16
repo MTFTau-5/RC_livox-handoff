@@ -1,0 +1,49 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "CMake: 配置（ROS 2 Jazzy）",
+      "type": "shell",
+      "command": "source /opt/ros/jazzy/setup.bash && cmake -S '${workspaceFolder}' -B '${workspaceFolder}/build' -DWITH_ROS2=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DPython3_EXECUTABLE=/usr/bin/python3 -DCMAKE_INSTALL_PREFIX='${workspaceFolder}/build/install' -DCMAKE_BUILD_TYPE=Release",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "CMake: 构建",
+      "type": "shell",
+      "command": "source /opt/ros/jazzy/setup.bash && cmake --build '${workspaceFolder}/build' -j4",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "dependsOn": "CMake: 配置（ROS 2 Jazzy）",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": ["$gcc"]
+    },
+    {
+      "label": "CTest: 运行测试",
+      "type": "shell",
+      "command": "ctest --test-dir '${workspaceFolder}/build' --output-on-failure",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "dependsOn": "CMake: 构建",
+      "group": "test",
+      "problemMatcher": []
+    },
+    {
+      "label": "CMake: 安装到 build/install",
+      "type": "shell",
+      "command": "source /opt/ros/jazzy/setup.bash && cmake --install '${workspaceFolder}/build'",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "dependsOn": "CMake: 构建",
+      "problemMatcher": []
+    }
+  ]
+}

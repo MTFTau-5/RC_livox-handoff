@@ -1,0 +1,172 @@
+"""Terrain-following RC chassis and raw, tilted MID-360 sweeps."""
+from math import atan2, cos, hypot, sin, pi, sqrt
+import numpy as np
+import mujoco as mj
+
+DT = .005
+GROUND = .025
+HEIGHT = 1.0  # above chassis contact plane, along body Z
+OFFSET = .15
+RISE, TOE, CREST = .60, 2.70, -.80
+GRADE = RISE/(TOE-CREST)
+LANDING = -1.30
+# Body centre, yaw. The sensor is ahead of this point.
+STARTS = {'east': (4.79, 0., pi/2), 'north': (0., 3.60, pi),
+          'west': (-4.42, 0., pi/2), 'south': (0., -5.16, pi),
+          'red': (-3.50, 4.25, -pi/2), 'blue': (3.50, 4.25, -pi/2)}
+C = 2**-.5
+BODY_TO_IMU = np.array([[0., 1., 0.], [-C, 0., C], [C, 0., C]])
+
+
+def knee(d):
+    """Smooth positive part and derivative across the 40 cm chassis footprint."""
+    if d <= -.2:
+        return 0., 0.
+    if d >= .2:
+        return d, 1.
+    u = (d+.2)/.4
+    return .4*u**3*(1.-.5*u), u*u*(3.-2*u)
+
+
+def terrain(x, y):
+    # Only evaluated at admissible centres. L1 can be entered through either landing.
+    if abs(x) < 3. and abs(y) < 3.:
+        return GROUND+RISE, 0.
+    if not 3. <= abs(x) <= 4. or y < -1.8:
+        return GROUND, 0.
+    lo, dlo = knee(TOE-y)
+    hi, dhi = knee(CREST-y)
+    return GROUND+GRADE*(lo-hi), -GRADE*(dlo-dhi)
+
+
+def chassis(base):
+    x, y, a = base
+    z, slope = terrain(x, y)
+    # Preserve horizontal heading and put the body Z axis along the terrain normal.
+    c, s = cos(a), sin(a)
+    forward = np.array([c, s, slope*s])/hypot(1., slope*s)
+    up = np.array([0., -slope, 1.])/hypot(1., slope)
+    return np.array([x, y, z]), np.column_stack((forward, np.cross(up, forward), up))
+
+
+def sensor(base):
+    centre, rot = chassis(base)
+    return centre+rot @ [OFFSET, 0., HEIGHT], rot
+
+
+def approach(value, target, limit):
+    return value + max(-limit, min(limit, target-value))
+
+
+class Robot:
+    def __init__(self, start, blocks, manual=False):
+        self.base = STARTS[start]
+        self.v = self.w = 0.
+        self.blocks = blocks
+        self.blocked = False
+        self.distance = 0.
+        # Preserve the recorded survey and scripted localization test profiles.
+        self.accel, self.braking, self.turn_accel = (3.5, 8., 6.) if manual else (1.5, 4.5, 3.5)
+
+    def free(self, x, y, yaw):
+        # Project the oriented 40 cm square onto field axes (conservative at corners).
+        r = .2*(abs(cos(yaw))+abs(sin(yaw)))
+        if max(abs(x), abs(y))+r >= 5.50:
+            return False
+        ax = abs(x)
+        # The visible side rails have openings at the 1 m transfer platforms.
+        # The invisible MJCF boxes span these openings, so use the mesh limits.
+        if 3+r <= ax <= 4-r and y >= -1.8+r:
+            return True
+        if abs(y-LANDING) <= .5-r and 2.5 <= ax <= 4-r:
+            return True
+        if ax <= 2.95-r and abs(y) <= 2.95-r:
+            return not ((ax < 1.5+r and abs(y) < 1.5+r) or
+                        (ax < 1.8+r and abs(y) < .5+r))
+        if (ax < 3+r and abs(y) < 3+r) or (ax < 4+r and abs(y) < TOE+r):
+            return False
+        if abs(x) < .135+r and abs(y-4.25) < .135+r:
+            return False
+        return all(abs(x-bx) >= r+.1 or abs(y-by) >= r+.1 for bx, by in self.blocks)
+
+    def step(self, command):
+        forward, turn, brake = command
+        x, y, yaw = self.base
+        # Leave enough room to rotate on the landing without rolling down the stairs.
+        if 3. <= abs(x) <= 4. and -1.8 < y < TOE and sin(yaw)*forward < 0:
+            limit = sqrt(2*self.accel*max(0., y-LANDING))
+            if abs(sin(yaw)) > .15:
+                forward = approach(0., forward, limit/abs(sin(yaw)))
+        v = approach(self.v, 0. if brake else forward, DT*(self.braking if brake else self.accel))
+        w = approach(self.w, 0. if brake else turn, DT*(8. if brake else self.turn_accel))
+        ds, da = DT*(self.v+v)/2, DT*(self.w+w)/2
+        a = yaw+da/2
+        ds_xy = ds/hypot(1., terrain(x, y)[1]*sin(a))
+        nx, ny = x+ds_xy*cos(a), y+ds_xy*sin(a)
+        self.blocked = False
+        if self.free(nx, ny, yaw+da):
+            self.base = (nx, ny, yaw+da)
+            self.distance += abs(ds)
+        elif self.free(x, y, yaw+da):
+            self.base = (x, y, yaw+da)
+            self.blocked = True
+            v = 0.
+        elif self.free(nx, ny, yaw):
+            self.base = (nx, ny, yaw)
+            self.distance += abs(ds)
+            self.blocked = True
+            w = 0.
+        else:
+            self.blocked = True
+            v = w = 0.
+        self.v, self.w = v, w
+        return sensor(self.base)
+
+
+class Field:
+    def __init__(self, root, start, manual=False):
+        self.model = mj.MjModel.from_xml_path(str(root/'rc2027_field/field_with_objects.xml'))
+        self.data = mj.MjData(self.model)
+        mj.mj_forward(self.model, self.data)
+        blocks = [tuple(self.data.body(f'skyblock_{i:02}').xpos[:2]) for i in range(1, 13)]
+        self.robot = Robot(start, blocks, manual=manual)
+        pattern = root/'catkin_ws/src/livox_laser_simulation/scan_mode/mid360.csv'
+        az, zen = np.deg2rad(np.loadtxt(pattern, delimiter=',', skiprows=1, usecols=(1, 2))).T
+        self.beams = np.column_stack((np.sin(zen)*np.cos(az), np.sin(zen)*np.sin(az), np.cos(zen)))
+        self.level = self.beams @ BODY_TO_IMU
+        self.ids, self.dist = np.empty(1000, np.int32), np.empty(1000)
+        self.current = self.previous = sensor(self.robot.base)
+        self.rng = np.random.default_rng(2029+['north','south','east','west','red','blue'].index(start))
+        self.phase = self.rng.integers(len(az))
+        self.frame = 0
+
+    def sweep(self, command):
+        samples, hits = [], []
+        for k in range(20):
+            prev, r0 = self.previous
+            p, rot = self.current
+            base = self.robot.base
+            nxt, r2 = self.robot.step(command)
+            # Specific force at the offset sensor includes both pitch and yaw lever arms.
+            acc = rot.T @ ((nxt+prev-2*p)/DT**2 + [0., 0., 9.81])
+            acc += self.rng.normal(0, .02, 3)
+            skew = rot.T @ (r2-r0)/(2*DT)
+            skew = .5*(skew-skew.T)
+            gyro = np.array([skew[2,1], skew[0,2], skew[1,0]])+self.rng.normal(0, .002, 3)
+            nose = atan2(rot[2,0], hypot(rot[0,0], rot[1,0]))
+            roll = atan2(rot[2,1], rot[2,2])
+            samples.append(np.r_[BODY_TO_IMU@gyro, BODY_TO_IMU@acc, p, base[2], nose, roll])
+            self.previous, self.current = self.current, (nxt, r2)
+            origin, mid = sensor(tuple((a+b)/2 for a,b in zip(base, self.robot.base)))
+            idx = (self.phase+np.arange(1000)) % len(self.beams)
+            self.phase += 1000
+            rays = self.level[idx] @ mid.T
+            mj.mj_multiRay(self.model, self.data, origin, rays.ravel(), None, True, -1,
+                           self.ids, self.dist, None, 1000, 70.)
+            ok = (self.dist >= .5) & (self.dist <= 13.) & (self.rng.random(1000) >= .1)
+            depth = (self.dist[ok]+self.rng.normal(0, .02, ok.sum()))[:, None]
+            # Last three columns are visualization-only field hits, never used in the estimator.
+            hits.append(np.column_stack((self.beams[idx[ok]]*depth, np.flatnonzero(ok)+k*1000,
+                                         origin+rays[ok]*depth)))
+        self.frame += 1
+        return np.array(samples, dtype='<f8'), np.vstack(hits).astype('<f4')

@@ -1,0 +1,53 @@
+lixvo:
+  ros__parameters:
+    use_external_imu: false
+    use_wheels: false
+    # FAST-LIO IMU axes to level chassis axes. RC field xacro, tilted forward and up.
+    lio_mount_rpy_deg: [45.0, 0.0, 90.0]
+    # imu_to_body: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    window_ms: 900
+    hop_ms: 300
+    max_gap_ms: 180
+    max_path_m: 1.5
+    max_turn_rad: 1.05
+    voxel_m: 0.07
+    key_distance_m: 0.45
+    key_turn_rad: 0.35
+    legacy_features: false
+    btc_planes: 5
+    btc_min_occupied: 6
+    btc_resolution_m: 0.20
+    btc_nms_m: 0.35
+    btc_neighbors: 10
+    sc_height_m: 1.9
+    sc_range_m: 12.0
+    sc_voxel_m: 0.15
+    sc_rings: 12
+    sc_sectors: 48
+    sc_longitudinal: 24
+    sc_lateral: 24
+    sc_copies: 3
+    sc_shift_m: 1.0
+    sc_count_key: false
+    sc_shortlist: 10
+    sc_search_ratio: 0.10
+    keys: 80
+    triangles: 240
+    candidates: 5
+    capacity: 5000
+    roi: true
+    loops: true
+    min_dice: 0.60
+    min_overlap: 0.45
+    vocabulary: ''
+    load_map: ''
+    online_mapping: true
+    # Optional reusable survey. Load if present, otherwise write once on validation.
+    stable_map_path: ''
+    save_on_exit: false
+    # Optional approximate transform of the odometry origin in the loaded map.
+    # Leave unset for a blind start. Set [0.0, 0.0, 0.0] only for coincident frames.
+    # map_from_odom_xyyaw_deg: [-3.75, 9.10, -90.0]
+    relocalization_radius_m: 1.5
+    relocalization_yaw_deg: 45.0
+    save_path: 'lixvo.map'

@@ -1,0 +1,32 @@
+"""Start mapping from Livox driver topics, or replay precomputed FAST-LIO2 outputs."""
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+from launch_ros.substitutions import FindPackageShare
+
+
+def generate_launch_description():
+    config = FindPackageShare('rc_lixvo')
+    use_sim = ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)
+    return LaunchDescription([
+        DeclareLaunchArgument('frontend', default_value='true'),
+        DeclareLaunchArgument('use_sim_time', default_value='false'),
+        DeclareLaunchArgument('external_imu', default_value='false'),
+        DeclareLaunchArgument('load_map', default_value=''),
+        DeclareLaunchArgument('stable_map_path', default_value=''),
+        DeclareLaunchArgument('save_path', default_value='lixvo.map'),
+        Node(package='fast_lio', executable='fastlio_mapping', output='screen',
+             condition=IfCondition(LaunchConfiguration('frontend')),
+             parameters=[PathJoinSubstitution([config, 'config', 'mid360_indoor.yaml']),
+                         {'use_sim_time': use_sim}]),
+        Node(package='rc_lixvo', executable='lixvo_node', output='screen',
+             parameters=[PathJoinSubstitution([config, 'config', 'indoor.yaml']),
+                         {'use_sim_time': use_sim,
+                          'use_external_imu': ParameterValue(LaunchConfiguration('external_imu'), value_type=bool),
+                          'load_map': ParameterValue(LaunchConfiguration('load_map'), value_type=str),
+                          'stable_map_path': ParameterValue(LaunchConfiguration('stable_map_path'), value_type=str),
+                          'save_path': ParameterValue(LaunchConfiguration('save_path'), value_type=str)}])
+    ])

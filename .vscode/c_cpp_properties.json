@@ -1,0 +1,32 @@
+{
+  "version": 4,
+  "configurations": [
+    {
+      "name": "Linux (ROS 2 Jazzy)",
+      "compilerPath": "/usr/bin/g++",
+      "compileCommands": "${workspaceFolder}/build/compile_commands.json",
+      "cStandard": "c17",
+      "cppStandard": "c++17",
+      "intelliSenseMode": "linux-gcc-x64",
+      "includePath": [
+        "${workspaceFolder}/include",
+        "${workspaceFolder}/build/btc",
+        "${workspaceFolder}/build/frontend/install/**",
+        "/usr/include/eigen3",
+        "/usr/include/pcl-1.14",
+        "/opt/ros/jazzy/include/**"
+      ],
+      "browse": {
+        "path": [
+          "${workspaceFolder}/include",
+          "${workspaceFolder}/build/btc",
+          "${workspaceFolder}/src",
+          "${workspaceFolder}/build/frontend/install",
+          "/usr/include/eigen3",
+          "/opt/ros/jazzy/include"
+        ],
+        "limitSymbolsToIncludedHeaders": true
+      }
+    }
+  ]
+}
