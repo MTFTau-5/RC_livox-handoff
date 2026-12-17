@@ -62,6 +62,34 @@ void filter() {
   w.geometry << 1, 0, .25, 0, 1, .2, -1, 0, .25;
   CHECK(b.wheel(w));
   CHECK(!a.predict(m));
+
+  // A delayed wheel observation between IMU ticks must reproduce the
+  // synchronous solution, including angular velocity at a displaced axle.
+  Filter delayed, sync;
+  const Vec lever(-.15, 0, -1.);
+  auto measurement = [](Time t) {
+    return Imu{t, Vec(0, 0, t * 1e-8), Vec(0, 0, 9.80665)};
+  };
+  for (auto *f : {&delayed, &sync})
+    f->start(0, pose(), measurement(0));
+  const Time mid = 15000000;
+  Vec speed = measurement(mid).gyro.cross(lever);
+  speed.z() = measurement(mid).gyro.z();
+  Wheel wheel{mid, w.geometry * speed, w.geometry, .02, lever};
+  for (int i = 1; i <= 8; i++) {
+    if (i == 2) {
+      CHECK(sync.predict(measurement(mid)));
+      CHECK(sync.wheel(wheel));
+    }
+    CHECK(sync.predict(measurement(i * 10000000)));
+    CHECK(delayed.predict(measurement(i * 10000000)));
+  }
+  CHECK(delayed.wheel(wheel));
+  CHECK(delayed.current().cov.isApprox(sync.current().cov));
+  CHECK(delayed.current().pose.matrix().isApprox(pose(0, 0, .032).matrix()));
+  CHECK(delayed.current().v.norm() < 1e-10);
+  CHECK(std::abs(delayed.angularVelocity().z() - .8) < 1e-10);
+  CHECK(!delayed.predict(measurement(second)));
 }
 Cloud room() {
   Cloud c;

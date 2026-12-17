@@ -16,6 +16,9 @@ STARTS = {'east': (4.79, 0., pi/2), 'north': (0., 3.60, pi),
           'red': (-3.50, 4.25, -pi/2), 'blue': (3.50, 4.25, -pi/2)}
 C = 2**-.5
 BODY_TO_IMU = np.array([[0., 1., 0.], [-C, 0., C], [C, 0., C]])
+# Two longitudinal encoders and one lateral encoder. Simulation geometry only.
+WHEEL_GEOMETRY = np.array([[1., 0., -.16], [1., 0., .16], [0., 1., 0.]])
+WHEEL_RADII = np.full(3, .03)
 
 
 def knee(d):
@@ -124,7 +127,7 @@ class Robot:
 
 
 class Field:
-    def __init__(self, root, start, manual=False):
+    def __init__(self, root, start, manual=False, eskf=False):
         self.model = mj.MjModel.from_xml_path(str(root/'rc2027_field/field_with_objects.xml'))
         self.data = mj.MjData(self.model)
         mj.mj_forward(self.model, self.data)
@@ -139,6 +142,8 @@ class Field:
         self.rng = np.random.default_rng(2029+['north','south','east','west','red','blue'].index(start))
         self.phase = self.rng.integers(len(az))
         self.frame = 0
+        self.eskf = eskf
+        self.aux_rng = np.random.default_rng(365)
 
     def sweep(self, command):
         samples, hits = [], []
@@ -146,16 +151,26 @@ class Field:
             prev, r0 = self.previous
             p, rot = self.current
             base = self.robot.base
+            speed = self.robot.v
             nxt, r2 = self.robot.step(command)
             # Specific force at the offset sensor includes both pitch and yaw lever arms.
             acc = rot.T @ ((nxt+prev-2*p)/DT**2 + [0., 0., 9.81])
-            acc += self.rng.normal(0, .02, 3)
             skew = rot.T @ (r2-r0)/(2*DT)
             skew = .5*(skew-skew.T)
-            gyro = np.array([skew[2,1], skew[0,2], skew[1,0]])+self.rng.normal(0, .002, 3)
+            gyro = np.array([skew[2,1], skew[0,2], skew[1,0]])
+            aux = []
+            if self.eskf:
+                # Independent sensor errors at the same reference point, in chassis axes.
+                ext_g = gyro + self.aux_rng.normal(0, .001, 3) + [.0002, -.0003, .0004]
+                ext_a = acc + self.aux_rng.normal(0, .015, 3) + [.008, -.006, .005]
+                rim = WHEEL_GEOMETRY @ [speed, 0., gyro[2]]
+                encoder = (rim + self.aux_rng.normal(0, .01, 3)) / WHEEL_RADII
+                aux = np.r_[ext_g, ext_a, encoder]
+            acc += self.rng.normal(0, .02, 3)
+            gyro += self.rng.normal(0, .002, 3)
             nose = atan2(rot[2,0], hypot(rot[0,0], rot[1,0]))
             roll = atan2(rot[2,1], rot[2,2])
-            samples.append(np.r_[BODY_TO_IMU@gyro, BODY_TO_IMU@acc, p, base[2], nose, roll])
+            samples.append(np.r_[BODY_TO_IMU@gyro, BODY_TO_IMU@acc, p, base[2], nose, roll, aux])
             self.previous, self.current = self.current, (nxt, r2)
             origin, mid = sensor(tuple((a+b)/2 for a,b in zip(base, self.robot.base)))
             idx = (self.phase+np.arange(1000)) % len(self.beams)

@@ -2,6 +2,8 @@
 
 当前版本面向 ROS 2 Jazzy、Mid-360 和 GTSAM iSAM2。**默认测试只需 Mid-360 点云与内置 IMU**。已有 FAST-LIO2 输出时可以只启动后端。独立 M-G365 和码盘默认关闭，节点不会等待它们，也不会注入虚构的零轮速。
 
+交接和复现实验从 [handoff/README.md](handoff/README.md) 开始。该目录包含环境准备、完整启动命令、键盘仿真控制、快照操作、最新在线建图结果，以及仿真所需场地模型和 MID-360 扫描表。
+
 原始设计保留在 [README (2).md](README%20%282%29.md)。本实现通过了合成回放与本机 ROS 2 收发测试。还没有实机录包、传感器外参、底盘几何、真值或目标 7840HS 的时延数据。
 
 ## 当前架构与场地测试
@@ -163,6 +165,14 @@ bash tools/drive.sh
 MuJoCo 右上角 `LOOP SUCCESS` 统计本轮新加入位姿图的有效回环，包括与旧地图建立的跨会话约束。`Last` 显示最近一次的历史节点与当前节点。按 `R` 或 `1` 至 `6` 会清零，终端和 `build/drive/<时间戳>/session.log` 同步输出 `LOOP_SUCCESS`。同一窗口内各轮日志用 `--- run_XX_起点 ... ---` 分隔。
 
 使用 `bash tools/drive.sh --map online` 从空图开始驾驶。RViz2 的 `/drive/reference` 此时显示 `/lixvo/map_cloud` 转换到场地坐标后的点云。仿真真值仅用于显示和评分。正常退出或重置会将本轮地图保存在轨迹 CSV 旁的同名 `.map` 文件中，通过独立回访等稳定性检查后另存 `.stable.map`。下一轮空图模式仍从头建图。运行 `bash tools/drive.sh --map online --check` 可自动完成东侧短距离往返，检查回环计数。
+
+**调试时保存完整图快照**。驾驶中在另一个终端执行以下命令，无需暂停或重启仿真。
+
+```sh
+bash tools/drive.sh --save-snapshot
+```
+
+命令在仿真所在的 ROS 域调用 `/lixvo/save`。默认域为 `117`，自定义域时两个终端需设置相同的 `LIXVO_SIM_DOMAIN`。服务在 10 秒内未响应时命令会超时退出。`queued` 表示请求已排队，看到仿真终端或 `session.log` 中的 `saved <路径>` 才表示写入完成。在线建图时，重复保存、重置和正常退出都会更新本轮的同一个 `run_XX_起点.map`。如需对比多个时刻，请在写入完成后将文件另存。
 
 | 按键 | 控制 |
 |---|---|

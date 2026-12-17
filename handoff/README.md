@@ -1,0 +1,108 @@
+# RC_lixvo 工作交接
+
+更新于 2026-12-17。本文档对应 `main` 分支本次交接提交。项目的完整实现说明、数据接口、参数选择和上游来源见根目录 [README.md](../README.md)、[README (2).md](../README%20%282%29.md) 和 [THIRD_PARTY.md](../THIRD_PARTY.md)。
+
+## 当前可运行架构
+
+```text
+MID-360 点云 + 雷达内置 IMU
+             ↓
+官方 FAST-LIO2 前端
+             ↓
+局部里程计和去畸变点云
+             ↓
+可选 15 状态 ESKF（M-G365 IMU + FAST-LIO2 位姿观测）
+             ↓
+重叠滑窗、BTC + SC++ 检索和几何确认
+             ↓
+GTSAM iSAM2 Pose3 位姿图
+             ↓
+在线全局点云、全局位姿和 map → odom 修正
+```
+
+当前图优化使用 GTSAM iSAM2。图内是 Pose3 先验、相邻关键帧位姿约束和经过验证的回环约束。外层 ESKF 是可选的局部状态估计器，当前键盘测试使用模拟 M-G365 IMU、融合 FAST-LIO2 位姿，不使用码盘。FAST-LIO2 自己也使用 MID-360 内置 IMU。图优化暂时没有 IMU 预积分因子、速度变量或 IMU bias 变量。
+
+空图模式通过 `--map online` 启动。首张有效子图建立地图原点，前端里程计连接关键帧，局部配准和确认回环逐步约束地图。在线点云和全局轨迹随图更新。程序退出时保存本轮地图。自动稳定地图验收需要多次独立回访证据，单次驾驶的回环数量不能代替验收。
+
+## 环境与首次构建
+
+已验证环境为 Ubuntu 24.04、ROS 2 Jazzy、Python 3.12、GTSAM 4.2、PCL、Eigen3、TBB、Boost.Serialization、CMake、colcon。桌面键盘仿真另需 MuJoCo、GLFW 和 NumPy。仿真数据文件已包含在本目录的 `assets/` 中。
+
+安装 ROS、C++ 构建依赖和图形驱动后，在项目根目录运行：
+
+```sh
+source /opt/ros/jazzy/setup.zsh
+python3 -m pip install mujoco glfw numpy
+bash tools/build_frontend.sh
+cmake -S . -B build -DWITH_ROS2=ON -DPython3_EXECUTABLE=/usr/bin/python3 \
+  -DCMAKE_INSTALL_PREFIX="$PWD/build/install" -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j4
+cmake --install build
+source build/frontend/install/setup.zsh
+source build/install/share/rc_lixvo/local_setup.zsh
+ctest --test-dir build --output-on-failure
+```
+
+`pip` 应安装到用于打开 MuJoCo 窗口的 Python 环境。ROS 2 桥接程序由 `/usr/bin/python3` 运行。如需指定不同的 MuJoCo Python，启动前设置 `MUJOCO_PYTHON=/path/to/python3`。若系统安装的 Jazzy Python 包无法从该解释器导入，须将所用 ROS Python 环境与 MuJoCo Python 环境分开配置。FAST-LIO2 和 Livox 接口按固定上游版本收录，前端脚本在 `build/frontend` 下构建适配 ROS 2 Jazzy 的副本。
+
+## 从空图启动键盘仿真
+
+在仓库根目录运行：
+
+```sh
+source /opt/ros/jazzy/setup.zsh
+source build/frontend/install/setup.zsh
+source build/install/share/rc_lixvo/local_setup.zsh
+bash tools/drive.sh --root "$PWD/handoff/assets" --map online --fusion eskf
+```
+
+这个命令从空图开始，启动 MuJoCo、FAST-LIO2、ESKF、在线 SLAM 和 RViz2。`--root` 指向本次交接包里的场地资源，不依赖原机器的 `~/lidar_and_robot`。如果另有自己的资源副本，可以省略 `--root`，程序默认读取 `~/lidar_and_robot`。
+
+点击 MuJoCo 窗口。初始 IMU 状态准备完成并显示 `READY` 后可以驾驶。方向键或 `W`、`A`、`S`、`D` 控制运动。按住 `Shift` 使用快速档，按住 `Ctrl` 使用慢速档，`Space` 刹车，`P` 暂停或继续。`1` 至 `4` 更换平地起点，`5` 和 `6` 选择红侧与蓝侧坡底，`R` 重置当前起点，`Esc` 退出。完整按键说明见主 README 的键盘仿真章节。
+
+`--fusion eskf` 使用仿真产生的独立 IMU 数据模拟 M-G365。`--fusion lio` 只用 FAST-LIO2 局部里程计。`--fusion wheels` 还会模拟三轮码盘，用于接口和算法测试。所有模式都不代表实机传感器标定结果。默认地图是既有双向绕场图，可用 `--map ring` 加载；`--map online` 才是无点云先验的在线建图测试。
+
+## 记录、日志与快照
+
+每次仿真输出写入新目录 `build/drive/<时间戳>/`。通常包括轨迹 CSV、节点日志、ROS 日志和退出时保存的地图。地图、CSV 和日志被 Git 忽略，不会混入源码提交或 ZIP。它们应从生成机器另行归档。
+
+终端和 `session.log` 中每条 `LOOP_SUCCESS` 表示一个通过确认并加入图的回环。它计数的是本轮新增因子。因子数量本身不说明整幅地图已稳定。
+
+驾驶过程中可在另一个终端请求完整图快照：
+
+```sh
+source /opt/ros/jazzy/setup.zsh
+source build/frontend/install/setup.zsh
+bash tools/drive.sh --save-snapshot
+```
+
+默认仿真 ROS 域为 `117`。快照终端会显示 `queued`，随后在仿真终端或日志中等待 `saved <路径>`，该消息出现后才表示写盘完成。使用自定义 `LIXVO_SIM_DOMAIN` 启动仿真时，快照命令也要使用相同的环境变量。
+
+检查已有日志和 CSV 时，可先运行：
+
+```sh
+rg 'LOOP_SUCCESS|saved|Local odom' build/drive/<时间戳>/session.log
+python3 -c "import csv, collections; p='build/drive/<时间戳>/run_01_east.csv'; c=collections.Counter(r['source'] for r in csv.DictReader(open(p))); print(c)"
+```
+
+## 最近一次空图 ESKF 驾驶
+
+本交接整理前保存的会话位于 `build/drive/20261217_204327_958201/`。该目录仍留在当前工作区，但属于本机运行产物，未放入交接 ZIP。
+
+- 模式为 `map=online`、`fusion=eskf`、无码盘。
+- 最终完整快照有 578 个节点、1047 个因子和 55 条成功回环记录。
+- 全程局部里程计与全局结果对仿真真值的平面 RMSE 分别为 8.58 cm 和 8.22 cm。高度 RMSE 分别为 2.43 cm 和 1.42 cm，偏航 RMSE 分别为 1.023° 和 0.638°。全程统计中全局结果略优。
+- 上台后 `t=100–160 s` 区间内，局部与全局平面 RMSE 分别为 5.68 cm 和 7.32 cm，全局高出 1.64 cm。同一时段的高度 RMSE 是 2.21 cm 和 0.74 cm，偏航 RMSE 是 1.059° 和 0.513°。回程高台区也有局部平面误差较低的片段。
+- 对快照中的高度跨层因子抽查后，观测高度差与仿真真值相符。例如节点 1 到 213 的真实高度变化约 +0.600 m，因子测量 +0.593 m。当前数据没有显示高台回环错误地关联到了地面高度。
+
+因此这组数据支持“全局优化在部分高台区间让平面误差变大”，但不支持“跨层高度因子普遍匹配到地面”这个解释。图优化最小化图中相对约束的加权残差，并不直接最小化仿真真值误差。局部窗口误差变化、约束权重和回环对整条轨迹的影响仍需结合 CSV 与快照继续定位。可复核数据位于会话目录中的 `run_01_east.csv`、`run_01_east.map`、`run_01_east.stable.map` 和 `session.log`。
+
+## 实机接口提示
+
+实机默认输入为 FAST-LIO2 的 MID-360 点云和内置 IMU。驱动需发布官方 Livox `CustomMsg` 与 IMU，ROS 话题及坐标定义见主 README 的数据接口表。M-G365 可通过 `/mg365/imu` 接入可选 ESKF。三轮码盘通过 `/wheel_states` 接入，启用前必须提供实测半径、方向、安装位置、IMU 到参考点的杆臂和协方差。当前演示模型只用于验证软件路径。点云、雷达内置 IMU、外置 IMU 的时间戳和外参需在实机上单独标定。
+
+## 版本、文件与分发说明
+
+README 与交接文档随当前源代码提交。ZIP 使用 `git archive` 从提交生成，包含已跟踪的源码、文档、测试和本目录所需仿真资源。编译目录和运行数据不包含在 ZIP 中。收到交接 ZIP 后先解压，再按“环境与首次构建”操作。
+
+仿真场地模型由 `assets/rc2027_field/` 提供，其随附 `LICENSE` 说明模型及网格许可和官方比赛设计的权利归属。MID-360 扫描表来自 Livox Laser Simulation，随附其上游 MIT `LICENSE`。第三方算法源码的许可及改动见根目录 `THIRD_PARTY.md`。Scan Context++ 上游许可限制非商业使用和相同方式共享，分发或用于商业项目时需按对应许可处理。

@@ -30,8 +30,10 @@ class Adapter : public rclcpp::Node {
   std::map<Time, Pose> poses;
   std::map<Time, Points::ConstSharedPtr> clouds;
   std::map<Time, Pose> future;
+  std::map<Time, Wheel> pendingWheels;
   Mat wheelGeometry, imuRotation;
   Mat lioToBody = Mat::Identity();
+  Vec imuOffset = Vec::Zero(), wheelOffset = Vec::Zero();
   Vec radii;
   double wheelNoise;
   std::string savePath, stablePath;
@@ -143,7 +145,7 @@ class Adapter : public rclcpp::Node {
         for (; x != x.end(); ++x, ++y, ++z) {
           Vec p(*x, *y, *z);
           if (p.allFinite() && p.norm() <= 13.)
-            scan.points.push_back(lioToBody * p);
+            scan.points.push_back(lioToBody * p - imuOffset);
         }
         if (scan.points.empty())
           continue;
@@ -182,6 +184,17 @@ class Adapter : public rclcpp::Node {
     Odom msg;
     msg.header.stamp = rclcpp::Time(t);
     msg.child_frame_id = "lixvo_body";
+    if (imuMode) {
+      const Vec velocity = p.linear().transpose() * filter.current().v;
+      const Vec omega = filter.angularVelocity();
+      auto &twist = msg.twist.twist;
+      twist.linear.x = velocity.x();
+      twist.linear.y = velocity.y();
+      twist.linear.z = velocity.z();
+      twist.angular.x = omega.x();
+      twist.angular.y = omega.y();
+      twist.angular.z = omega.z();
+    }
     auto send = [&](const Pose &x, const char *parent, const char *child) {
       geometry_msgs::msg::TransformStamped tr;
       msg.header.frame_id = parent;
@@ -233,7 +246,16 @@ class Adapter : public rclcpp::Node {
         future.erase(future.begin());
         return;
       }
-      filter.start(t, p, startup.front());
+      auto first = std::lower_bound(startup.begin(), startup.end(), t,
+                                    [](const Imu &m, Time time) { return m.t < time; });
+      Imu initial = *first;
+      if (first->t > t) {
+        const auto &prev = *(first - 1);
+        const double u = double(t - prev.t) / (first->t - prev.t);
+        initial.gyro = prev.gyro + u * (first->gyro - prev.gyro);
+        initial.accel = prev.accel + u * (first->accel - prev.accel);
+      }
+      filter.start(t, p, initial);
       poses[t] = p;
       future.erase(future.begin());
       started = true;
@@ -243,9 +265,16 @@ class Adapter : public rclcpp::Node {
           return;
         }
       startup.clear();
+      RCLCPP_INFO(get_logger(), "Local ESKF initialized from FAST-LIO2 and external IMU");
     }
     if (!started)
       return;
+    while (!pendingWheels.empty() && pendingWheels.begin()->first <= filter.current().t) {
+      if (!filter.wheel(pendingWheels.begin()->second))
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "wheel sample outside IMU history, duplicate or invalid");
+      pendingWheels.erase(pendingWheels.begin());
+    }
     while (!future.empty() && future.begin()->first <= filter.current().t) {
       auto [t, p] = *future.begin();
       future.erase(future.begin());
@@ -259,6 +288,7 @@ class Adapter : public rclcpp::Node {
     started = false;
     startup.clear();
     future.clear();
+    pendingWheels.clear();
     poses.clear();
     clouds.clear();
   }
@@ -297,9 +327,10 @@ class Adapter : public rclcpp::Node {
     if (!x.translation().allFinite() || !(std::abs(q.norm() - 1) < .01))
       return;
     // FAST-LIO starts in the initial IMU axes. Express both ends of the
-    // relative transform in chassis axes, keeping the IMU reference point.
+    // relative transform in chassis axes, then shift both origins to the ESKF IMU.
     x.translation() = lioToBody * x.translation();
     x.linear() = lioToBody * q.normalized().toRotationMatrix() * lioToBody.transpose();
+    x.translation() += x.linear() * imuOffset - imuOffset;
     Time t = stamp(msg.header);
     if (!imuMode) {
       poses[t] = x;
@@ -437,7 +468,14 @@ public:
           pair();
         });
     imuMode = declare_parameter("use_external_imu", false);
+    auto offset = [this](const std::string &name) -> Vec {
+      auto v = declare_parameter<std::vector<double>>(name, {0., 0., 0.});
+      if (v.size() != 3 || !Eigen::Map<const Vec>(v.data()).allFinite())
+        throw std::invalid_argument(name + " requires three finite offsets in metres");
+      return Eigen::Map<const Vec>(v.data());
+    };
     if (imuMode) {
+      imuOffset = offset("lio_to_external_imu_m");
       auto r = declare_parameter<std::vector<double>>("imu_to_body", {1, 0, 0, 0, 1, 0, 0, 0, 1});
       if (r.size() != 9)
         throw std::invalid_argument("imu_to_body expects 9 values");
@@ -447,7 +485,9 @@ public:
       imuSub = create_subscription<Inertial>("/mg365/imu", rclcpp::SensorDataQoS().keep_last(500),
                                              [this](Inertial::ConstSharedPtr m) { onImu(*m); });
     }
-    if (declare_parameter("use_wheels", false)) {
+    const bool useWheels = declare_parameter("use_wheels", false);
+    if (useWheels) {
+      wheelOffset = offset("imu_to_wheel_origin_m");
       auto g = declare_parameter<std::vector<double>>("wheel_geometry", std::vector<double>{});
       auto r = declare_parameter<std::vector<double>>("wheel_radii", std::vector<double>{});
       wheelNoise = declare_parameter("wheel_sigma", .05);
@@ -456,17 +496,25 @@ public:
       wheelGeometry = Eigen::Map<Mat>(g.data()).transpose();
       radii = Eigen::Map<Vec>(r.data());
       if (!wheelGeometry.allFinite() || !wheelGeometry.fullPivLu().isInvertible() ||
-          wheelGeometry.fullPivLu().rcond() < 1e-4 || !(radii.array() > 0).all() || !(wheelNoise > 0))
+          wheelGeometry.fullPivLu().rcond() < 1e-4 || !radii.allFinite() || !(radii.array() > 0).all() ||
+          !std::isfinite(wheelNoise) || !(wheelNoise > 0))
         throw std::invalid_argument("invalid wheel calibration");
       wheelSub = create_subscription<Wheels>("/wheel_states", 32, [this](Wheels::ConstSharedPtr m) {
         if (!started || m->velocity.size() != 3)
           return;
         Vec speed = radii.cwiseProduct(Eigen::Map<const Vec>(m->velocity.data()));
-        if (!filter.wheel({stamp(m->header), speed, wheelGeometry, wheelNoise}))
+        const Time t = stamp(m->header);
+        if (!speed.allFinite() || t > filter.current().t + 100000000 || pendingWheels.size() >= 64) {
           RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                               "wheel sample outside IMU history or invalid");
+                               "invalid or unsynchronized wheel sample");
+          return;
+        }
+        pendingWheels.emplace(t, Wheel{t, speed, wheelGeometry, wheelNoise, wheelOffset});
+        fuse();
       });
     }
+    RCLCPP_INFO(get_logger(), "Local odom: %s, wheels=%d | global: GTSAM iSAM2 Pose3",
+                imuMode ? "ESKF (M-G365 + FAST-LIO2)" : "FAST-LIO2", useWheels);
     saveService = create_service<Trigger>(
         "lixvo/save", [this](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
           std::lock_guard<std::mutex> lock(mutex);
@@ -490,6 +538,8 @@ public:
     if (saveOnExit && slam->mappingProgress() && slam->correction()) {
       try {
         slam->snapshot().save(savePath);
+        RCLCPP_INFO(get_logger(), "saved full online graph snapshot %s (%zu nodes, %zu factors)",
+                    savePath.c_str(), slam->snapshot().nodes.size(), slam->snapshot().edges.size());
       } catch (const std::exception &e) {
         RCLCPP_ERROR(get_logger(), "map save on exit: %s", e.what());
       }

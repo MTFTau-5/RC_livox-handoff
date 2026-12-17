@@ -6,9 +6,14 @@
 namespace lixvo {
 namespace {
 using Matrix = Eigen::MatrixXd;
-State propagate(State x, const Imu &m) {
+Imu interpolate(const Imu &a, const Imu &b, Time t) {
+  const double u = double(t - a.t) / (b.t - a.t);
+  return {t, a.gyro + u * (b.gyro - a.gyro), a.accel + u * (b.accel - a.accel)};
+}
+State propagate(State x, const Imu &prev, const Imu &m) {
   const double dt = (m.t - x.t) * 1e-9;
-  const Vec a = m.accel - x.ba, w = m.gyro - x.bg;
+  const Vec a = .5 * (prev.accel + m.accel) - x.ba;
+  const Vec w = .5 * (prev.gyro + m.gyro) - x.bg;
   const Mat r = x.pose.linear() * expSO3(w * dt * 0.5);
   const Vec acc = r * a - Vec(0, 0, 9.80665);
   x.pose.translation() += dt * x.v + 0.5 * dt * dt * acc;
@@ -20,6 +25,8 @@ State propagate(State x, const Imu &m) {
   f.block<3, 3>(0, 3) = Mat::Identity() * dt;
   f.block<3, 3>(3, 6) = -r * skew(a) * dt;
   f.block<3, 3>(3, 12) = -r * dt;
+  f.block<3, 3>(0, 6) = .5 * dt * f.block<3, 3>(3, 6);
+  f.block<3, 3>(0, 12) = .5 * dt * f.block<3, 3>(3, 12);
   f.block<3, 3>(6, 6) = expSO3(-w * dt);
   f.block<3, 3>(6, 9) = -Mat::Identity() * dt;
   x.cov = f * x.cov * f.transpose();
@@ -56,7 +63,7 @@ bool Filter::predict(Imu m) {
   if (history.empty() || m.t <= current().t || m.t - current().t > 100000000 || !m.gyro.allFinite() ||
       !m.accel.allFinite())
     return false;
-  history.push_back({m, propagate(current(), m), {}, {}});
+  history.push_back({m, propagate(current(), history.back().imu, m), {}, {}});
   while (history.size() > 1 && history[1].x.t < m.t - 2 * second)
     history.pop_front();
   return true;
@@ -68,12 +75,12 @@ std::optional<Pose> Filter::at(Time t) const {
       std::lower_bound(history.begin(), history.end(), t, [](auto &a, Time b) { return a.x.t < b; });
   if (i->x.t == t)
     return i->x.pose;
-  Imu m = i->imu;
-  m.t = t;
-  return propagate((i - 1)->x, m).pose;
+  const auto &prev = *(i - 1);
+  return propagate(prev.x, prev.imu, interpolate(prev.imu, i->imu, t)).pose;
 }
 bool Filter::wheel(const Wheel &w) {
-  if (!(w.sigma > 0) || !w.geometry.allFinite() || !w.speed.allFinite() ||
+  if (!(w.sigma > 0) || !std::isfinite(w.sigma) || !w.geometry.allFinite() ||
+      !w.offset.allFinite() || !w.speed.allFinite() ||
       w.geometry.fullPivLu().rcond() < 1e-4 || !w.geometry.fullPivLu().isInvertible())
     return false;
   return correct(w.t, nullptr, &w);
@@ -84,8 +91,7 @@ bool Filter::correct(Time t, const Pose *pose, const Wheel *wheel) {
   auto it =
       std::lower_bound(history.begin(), history.end(), t, [](auto &a, Time b) { return a.x.t < b; });
   if (it->x.t != t) {
-    Imu m = it->imu;
-    m.t = t;
+    Imu m = interpolate((it - 1)->imu, it->imu, t);
     it = history.insert(it, Record{m, State{}, {}, {}});
   }
   if ((pose && it->lio) || (wheel && it->wheel))
@@ -97,7 +103,7 @@ bool Filter::correct(Time t, const Pose *pose, const Wheel *wheel) {
   // Replay later observations as well as all intervening IMU intervals.
   for (; it != history.end(); ++it) {
     auto &x = it->x;
-    x = propagate((it - 1)->x, it->imu);
+    x = propagate((it - 1)->x, (it - 1)->imu, it->imu);
     if (it->lio) {
       Matrix h = Matrix::Zero(6, 15), noise = Matrix::Identity(6, 6);
       h.block<3, 3>(0, 0) = h.block<3, 3>(3, 6) = Mat::Identity();
@@ -113,8 +119,11 @@ bool Filter::correct(Time t, const Pose *pose, const Wheel *wheel) {
       Matrix h = Matrix::Zero(3, 15);
       h.block<2, 3>(0, 3) = x.pose.linear().transpose().topRows<2>();
       h.block<2, 3>(0, 6) = skew(v).topRows<2>();
+      const Vec omega = it->imu.gyro - x.bg;
+      v += omega.cross(w.offset);
+      h.block<2, 3>(0, 9) = skew(w.offset).topRows<2>();
       h(2, 11) = -1;
-      v.z() = it->imu.gyro.z() - x.bg.z();
+      v.z() = omega.z();
       update(x, w.geometry * h, w.speed - w.geometry * v, Mat::Identity() * w.sigma * w.sigma);
     }
   }

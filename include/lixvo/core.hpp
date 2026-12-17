@@ -64,6 +64,8 @@ struct Wheel {
   Vec speed;
   Mat geometry;
   double sigma;
+  // Vector from the filter reference point to the wheel geometry origin, in body axes.
+  Vec offset = Vec::Zero();
 };
 struct State {
   Time t{};
@@ -87,6 +89,7 @@ public:
   bool lio(Time t, const Pose &p) { return correct(t, &p, nullptr); }
   bool wheel(const Wheel &w);
   const State &current() const { return history.back().x; }
+  Vec angularVelocity() const { return history.back().imu.gyro - current().bg; }
   std::optional<Pose> at(Time t) const;
 };
 } // namespace lixvo

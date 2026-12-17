@@ -16,7 +16,7 @@ from rclpy.qos import QoSProfile, DurabilityPolicy
 from livox_ros_driver2.msg import CustomMsg, CustomPoint
 from geometry_msgs.msg import Point
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import Imu, PointCloud2
+from sensor_msgs.msg import Imu, JointState, PointCloud2
 from sensor_msgs_py.point_cloud2 import create_cloud_xyz32, read_points_numpy
 from std_msgs.msg import Header
 from visualization_msgs.msg import Marker, MarkerArray
@@ -79,6 +79,9 @@ def main():
     node = rclpy.create_node('field_keyboard_bridge')
     lidar = node.create_publisher(CustomMsg, '/livox/lidar', 10)
     imu = node.create_publisher(Imu, '/livox/imu', 100)
+    fusion = sys.argv[3]
+    external = node.create_publisher(Imu, '/mg365/imu', 100) if fusion != 'lio' else None
+    wheels = node.create_publisher(JointState, '/wheel_states', 32) if fusion == 'wheels' else None
     retained = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     reference = node.create_publisher(PointCloud2, '/drive/reference', retained)
     cloud = node.create_publisher(PointCloud2, '/drive/hits', retained)
@@ -108,7 +111,9 @@ def main():
     csv_file = Path(sys.argv[2]).open('w', newline='', buffering=1)
     out = csv.writer(csv_file)
     out.writerow(['t_s','source','field_x','field_y','yaw_rad','truth_x','truth_y','truth_yaw_rad','xy_m','yaw_deg',
-                  'field_z','truth_z','z_error_m','nose_deg','truth_nose_deg','roll_deg','truth_roll_deg'])
+                  'field_z','truth_z','z_error_m','nose_deg','truth_nose_deg','roll_deg','truth_roll_deg',
+                  'vx_m_s','vy_m_s','vz_m_s','wz_rad_s'])
+    last_display = [-1., -1., -1.]
 
     def on_pose(m, idx):
         if first is None:
@@ -135,15 +140,23 @@ def main():
         gt = truth[j][1]*(1-pos+j)+truth[min(j+1, len(truth)-1)][1]*(pos-j)
         error = hypot(x-gt[0], y-gt[1])
         dyaw = degrees(atan2(sin(yaw-gt[3]), cos(yaw-gt[3])))
-        paths[idx].append((x, y, z, yaw, nose, roll))
+        v = m.twist.twist.linear
+        motion = [v.x, v.y, v.z, m.twist.twist.angular.z] if external else ['']*4
         out.writerow([t, 'local' if idx == 1 else 'global', x, y, yaw, gt[0], gt[1], gt[3], error, dyaw,
-                      z, gt[2], z-gt[2], degrees(nose), degrees(gt[4]), degrees(roll), degrees(gt[5])])
+                      z, gt[2], z-gt[2], degrees(nose), degrees(gt[4]), degrees(roll), degrees(gt[5]), *motion])
+        # Keep full-rate telemetry but avoid feeding 400 display updates per second to the GUI.
+        if external and t-last_display[idx] < .049:
+            return
+        last_display[idx] = t
+        paths[idx].append((x, y, z, yaw, nose, roll))
         print('POSE', idx, f'{t:.3f} {error:.4f} {dyaw:.2f} {z-gt[2]:.4f} {degrees(nose):.2f}', flush=True)
 
-    node.create_subscription(Odometry, '/lixvo/odom', lambda m: on_pose(m, 1), 32)
-    node.create_subscription(Odometry, '/lixvo/global', lambda m: on_pose(m, 2), 32)
+    node.create_subscription(Odometry, '/lixvo/odom', lambda m: on_pose(m, 1), 200)
+    node.create_subscription(Odometry, '/lixvo/global', lambda m: on_pose(m, 2), 200)
     deadline = time.monotonic()+15
     while not (lidar.get_subscription_count() and imu.get_subscription_count()
+               and (external is None or external.get_subscription_count())
+               and (wheels is None or wheels.get_subscription_count())
                and node.count_publishers('/lixvo/odom') and node.count_subscribers('/cloud_registered_body')):
         if time.monotonic() > deadline:
             raise RuntimeError('FAST-LIO2 or lixvo_node did not start')
@@ -162,14 +175,15 @@ def main():
         count, = struct.unpack('<I', raw)
         if count > 20000:
             raise ValueError('invalid scan size')
-        samples = np.frombuffer(read_exact(20*12*8), '<f8').reshape(20,12)
+        width = 21 if external else 12
+        samples = np.frombuffer(read_exact(20*width*8), '<f8').reshape(20, width)
         hits = np.frombuffer(read_exact(count*7*4), '<f4').reshape(count,7)
         if first is None:
-            first = samples[0, 6:]
+            first = samples[0, 6:12]
         now = start+frame*100_000_000
         for j, row in enumerate(samples):
-            truth.append((frame*.1+j*.005, row[6:]))
-        paths[0].append(samples[-1, 6:])
+            truth.append((frame*.1+j*.005, row[6:12]))
+        paths[0].append(samples[-1, 6:12])
         pts = [CustomPoint(x=float(x), y=float(y), z=float(z), offset_time=int(i)*5000,
                            line=int(i)%4, tag=16) for x,y,z,i in hits[:, :4]]
         scan = CustomMsg(timebase=now, points=pts, point_num=len(pts))
@@ -181,6 +195,14 @@ def main():
             g, a = m.angular_velocity, m.linear_acceleration
             g.x,g.y,g.z,a.x,a.y,a.z = map(float, row[:6])
             imu.publish(m)
+            if external:
+                ext = Imu(header=Header(frame_id='mg365', stamp=m.header.stamp))
+                g, a = ext.angular_velocity, ext.linear_acceleration
+                g.x,g.y,g.z,a.x,a.y,a.z = map(float, row[12:18])
+                external.publish(ext)
+            if wheels and j % 2 == 0:
+                wheels.publish(JointState(header=Header(stamp=m.header.stamp),
+                                          name=['left', 'right', 'lateral'], velocity=row[18:21].tolist()))
             if j%5 == 4:
                 rclpy.spin_once(node, timeout_sec=.002)
         cloud.publish(create_cloud_xyz32(Header(frame_id='field', stamp=stamp(now)),

@@ -17,7 +17,8 @@ import time
 import glfw
 import mujoco as mj
 import numpy as np
-from robot import Field, STARTS, BODY_TO_IMU, OFFSET, HEIGHT, GROUND, RISE, LANDING, chassis
+from robot import (Field, STARTS, BODY_TO_IMU, OFFSET, HEIGHT, GROUND, RISE, LANDING,
+                   WHEEL_GEOMETRY, WHEEL_RADII, chassis)
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT/'build'
@@ -33,23 +34,24 @@ SLOW, NORMAL, FAST_DRIVE = (.8, 1.), (1.6, 1.6), (3., 2.)
 FAST = BUILD/'frontend/install/fast_lio/lib/fast_lio/fastlio_mapping'
 
 
-def stop(procs):
+def stop(procs, timeout=20):
     for proc in procs:
         if proc.poll() is None:
             proc.send_signal(signal.SIGINT)
     for proc in procs:
         try:
-            proc.wait(timeout=3)
+            proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
 
 
 class Session:
-    def __init__(self, output, map_name, blind):
+    def __init__(self, output, map_name, blind, fusion):
         self.output = output
         self.map_name = map_name
         self.blind = blind
+        self.fusion = fusion
         self.workers = []
         self.log = (output/'session.log').open('a')
         self.rviz = None
@@ -96,7 +98,8 @@ class Session:
         self.started = time.monotonic()
         self.telemetry = self.output/f'run_{self.index:02}_{start}.csv'
         print('Telemetry:', self.telemetry, flush=True)
-        print(f'--- {self.telemetry.stem} map={self.map_name} ---', file=self.log, flush=True)
+        print(f'--- {self.telemetry.stem} map={self.map_name} fusion={self.fusion} ---',
+              file=self.log, flush=True)
         if self.map_name == 'online':
             prior = ['-p', 'online_mapping:=true', '-p', 'save_on_exit:=true',
                      '-p', 'save_path:='+str(self.telemetry.with_suffix('.map')),
@@ -107,9 +110,15 @@ class Session:
             if not self.blind:
                 prior += ['-p', 'map_from_odom_xyyaw_deg:='+str(ODOM_ORIGINS[start])]
             reference = self.output/'prior.ply'
+        sensors = ['-p', 'use_external_imu:='+str(self.fusion != 'lio').lower(),
+                   '-p', 'use_wheels:='+str(self.fusion == 'wheels').lower()]
+        if self.fusion == 'wheels':
+            sensors += ['-p', 'wheel_geometry:='+str(WHEEL_GEOMETRY.ravel().tolist()),
+                        '-p', 'wheel_radii:='+str(WHEEL_RADII.tolist()),
+                        '-p', f'imu_to_wheel_origin_m:=[{-OFFSET},0.0,{-HEIGHT}]']
         node = self.spawn([BUILD/'lixvo_node', '--ros-args', '--params-file',
                             ROOT/'config/indoor.yaml', *prior,
-                            '-p', 'use_external_imu:=false', '-p', 'use_wheels:=false',
+                            *sensors,
                             '-p', 'lio_mount_rpy_deg:=[45.0,0.0,90.0]'],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.workers.append(node)
@@ -118,7 +127,8 @@ class Session:
         self.workers.append(self.spawn([FAST, '--ros-args', '--params-file', ROOT/'config/mid360_indoor.yaml',
                             '-p', 'mapping.extrinsic_est_en:=false', '-p', 'mapping.extrinsic_T:=[0.0,0.0,0.0]']))
         self.bridge = self.spawn(['/usr/bin/python3', ROOT/'tools/drive/bridge.py',
-                                  reference, self.telemetry], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                                  reference, self.telemetry, self.fusion],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.workers.append(self.bridge)
         os.set_blocking(self.bridge.stdout.fileno(), False)
         self.open_rviz()
@@ -316,6 +326,8 @@ class View:
              f'Rise {base[2]-GROUND:.3f} m    Nose {degrees(asin(rot[2,0])):+.1f} deg')
         stats = ['ONLINE MAPPING' if session.map_name == 'online' else
                  session.map_name.upper()+('   BLIND START' if session.blind else '   ODOM AID')]
+        stats.append({'lio': 'FAST-LIO2', 'eskf': 'ESKF   G365',
+                      'wheels': 'ESKF   G365 + 3 ENC'}[session.fusion])
         stats.append(f'LOOP SUCCESS  {session.loop_count}')
         if session.loop_line:
             stats.append(session.loop_line)
@@ -365,6 +377,8 @@ def main():
     parser.add_argument('--map', choices=[*MAPS, 'online'], default='ring',
                         help='use a prior survey or start a new online map')
     parser.add_argument('--blind', action='store_true', help='omit the odometry origin for cold start')
+    parser.add_argument('--fusion', choices=('lio', 'eskf', 'wheels'), default='lio',
+                        help='FAST-LIO2 alone, ESKF with simulated G365, or ESKF with G365 and encoders')
     args = parser.parse_args()
     output = BUILD/'drive'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     output.mkdir(parents=True)
@@ -374,10 +388,10 @@ def main():
         if not map_path.is_file():
             raise FileNotFoundError(f'{map_path} missing. Use --map online to start without a survey.')
         subprocess.run([BUILD/'lixvo_map', 'export', map_path, output/'prior.ply'], check=True)
-    session = Session(output, args.map, args.blind)
+    session = Session(output, args.map, args.blind, args.fusion)
     view = sweeps = None
     try:
-        field = Field(args.root, args.start, manual=not args.check)
+        field = Field(args.root, args.start, manual=not args.check, eskf=args.fusion != 'lio')
         view = View(field)
         view.start = args.start
         view.follow = args.start in ('red', 'blue')
@@ -400,7 +414,7 @@ def main():
                 view.pressed.clear()
                 session.start(view.start)
                 sweeps.close()
-                field = Field(args.root, view.start, manual=not args.check)
+                field = Field(args.root, view.start, manual=not args.check, eskf=args.fusion != 'lio')
                 sweeps = SweepWorker(field, session.bridge.stdin)
             frame = sweeps.frame
             command = view.command()
@@ -455,6 +469,15 @@ def main():
                 print('Smoke test', sweeps.robot.base, session.status, 'loops', session.loop_count)
                 if 1 not in session.status or session.status[1][0] < frame*.1-.6:
                     raise RuntimeError('Missing odometry')
+                if args.fusion != 'lio':
+                    with session.telemetry.open() as stream:
+                        local = [r for r in csv.DictReader(stream) if r['source'] == 'local']
+                    stamps = np.array([float(r['t_s']) for r in local])
+                    velocity = np.array([float(r['vx_m_s']) for r in local])
+                    print(f'ESKF {len(local)} samples, max vx={velocity.max():.3f} m/s')
+                    if (len(stamps) < (frame-15)*20 or np.any(np.diff(stamps) <= 0)
+                            or not np.isfinite(velocity).all() or velocity.max() < .4):
+                        raise RuntimeError('Invalid ESKF timestamps, output rate or body velocity')
                 if (revisit_test or (args.map == 'ring' and view.start == 'east' and not args.blind)) and not session.loop_count:
                     raise RuntimeError('No confirmed loop during the east test')
                 if ramp_test:
