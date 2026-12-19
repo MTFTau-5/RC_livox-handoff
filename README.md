@@ -40,18 +40,18 @@ RC_livox-handoff/
 
 The tracked repository contains source code, documents, tests and simulation assets. Generated `build*/` directories, `*.map` snapshots and runtime logs are excluded by `.gitignore`.
 
-## Latest result
+## Simulation result
 
 **2026-12-19 — Online mapping from an empty map with ESKF, without wheel odometry**
 
-Latest run: `build/drive/20261219_170824_444166/run_02_east`. The trajectory covers 107.825 s, with 102.46 m reported by the backend at the end of the run. The final full snapshot contains **227 nodes, 408 factors and 20 accepted loop closures**. A validated `run_02_east.stable.map` was also generated.
+Selected run: `build/drive/20261219_181437_658425/run_07_east`. The trajectory covers 234.495 s, with 196.47 m reported by the backend at the end of the run. The final full snapshot contains **450 nodes, 825 factors and 49 accepted loop closures**. A validated `run_07_east.stable.map` was also generated.
 
-The following metrics compare all valid output samples with simulation ground truth, grouped by the `source` column in `run_02_east.csv`.
+The following metrics compare all valid output samples with simulation ground truth, grouped by the `source` column in `run_07_east.csv`.
 
 | Output | Samples | Planar RMSE | Maximum planar error | Height RMSE | Yaw RMSE |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Local ESKF | 21,486 | 9.74 cm | 50.96 cm | 2.12 cm | 0.850° |
-| Global iSAM2 | 21,285 | 9.22 cm | 45.24 cm | 2.39 cm | 0.720° |
+| Local ESKF | 46,820 | 4.29 cm | 16.47 cm | 2.28 cm | 0.251° |
+| Global iSAM2 | 46,620 | 6.63 cm | 20.70 cm | 1.67 cm | 0.515° |
 
 This is a simulation result. Raw CSV files, maps and logs remain in the local run directory and are not included in the source commit. The current test suite passes **4/4 tests** with `ctest --test-dir build --output-on-failure`.
 
