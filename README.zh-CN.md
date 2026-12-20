@@ -151,7 +151,7 @@ ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
 ```sh
 source /opt/ros/jazzy/setup.zsh
 bash tools/build_frontend.sh
-cmake -S . -B build -DWITH_ROS2=ON -DWITH_RESTRICTED_DESCRIPTORS=OFF \
+cmake -S . -B build -DWITH_ROS2=ON -DWITH_RESTRICTED_DESCRIPTORS=ON \
   -DPython3_EXECUTABLE=/usr/bin/python3 \
   -DCMAKE_INSTALL_PREFIX="$PWD/build/install" -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
