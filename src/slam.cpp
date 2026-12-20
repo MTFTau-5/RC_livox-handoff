@@ -9,6 +9,12 @@ namespace lixvo {
 namespace {
 void validate(const Config &c) {
   c.context.validate();
+#if !LIXVO_HAS_RESTRICTED_DESCRIPTORS
+  if (!c.legacy)
+    throw std::invalid_argument(
+        "BTC and Scan Context++ are disabled in this build; use legacy_features=true "
+        "or rebuild with -DWITH_RESTRICTED_DESCRIPTORS=ON");
+#endif
   if (!c.legacy && (c.btcPlanes < 1 || c.btcPlanes > 10 || c.btcSummary < 1 || c.btcSummary > 50 ||
                     !(c.btcResolution >= .05 && c.btcResolution <= 1 && c.btcNms > 0 && c.btcNms <= 5)))
     throw std::invalid_argument("invalid BTC parameters");

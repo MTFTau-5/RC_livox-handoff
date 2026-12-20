@@ -362,6 +362,12 @@ public:
     w.turn = declare_parameter("max_turn_rad", w.turn);
     w.voxel = declare_parameter("voxel_m", w.voxel);
     c.legacy = declare_parameter("legacy_features", false);
+#if !LIXVO_HAS_RESTRICTED_DESCRIPTORS
+    if (!c.legacy)
+      throw std::invalid_argument(
+          "legacy_features must be true in the compliant build. "
+          "Use -DWITH_RESTRICTED_DESCRIPTORS=ON only after reviewing THIRD_PARTY.md");
+#endif
     c.btcPlanes = declare_parameter("btc_planes", c.btcPlanes);
     c.btcSummary = declare_parameter("btc_min_occupied", c.btcSummary);
     c.btcResolution = declare_parameter("btc_resolution_m", c.btcResolution);

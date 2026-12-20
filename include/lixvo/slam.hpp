@@ -6,6 +6,9 @@
 #include <unordered_map>
 
 namespace lixvo {
+#ifndef LIXVO_HAS_RESTRICTED_DESCRIPTORS
+#define LIXVO_HAS_RESTRICTED_DESCRIPTORS 0
+#endif
 using Bits = uint64_t;
 struct Key {
   Vec p;
@@ -30,7 +33,9 @@ struct Config {
   bool roi = true, loops = true;
   double keyDistance = .45, keyTurn = .35, minDice = .60, minOverlap = .45;
   Time exclusion = 8 * second;
-  bool legacy = false;
+  // The navigation build defaults to BTC + Scan Context++. The in-tree
+  // legacy descriptor remains available with WITH_RESTRICTED_DESCRIPTORS=OFF.
+  bool legacy = LIXVO_HAS_RESTRICTED_DESCRIPTORS == 0;
   sc::Settings context;
   int btcPlanes = 5, btcSummary = 6;
   double btcResolution = .20, btcNms = .35;

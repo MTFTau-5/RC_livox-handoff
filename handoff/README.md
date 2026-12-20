@@ -22,6 +22,8 @@ GTSAM iSAM2 Pose3 位姿图
 
 当前图优化使用 GTSAM iSAM2。图内是 Pose3 先验、相邻关键帧位姿约束和经过验证的回环约束。外层 ESKF 是可选的局部状态估计器，当前键盘测试使用模拟 M-G365 IMU、融合 FAST-LIO2 位姿，不使用码盘。FAST-LIO2 自己也使用 MID-360 内置 IMU。图优化暂时没有 IMU 预积分因子、速度变量或 IMU bias 变量。
 
+本仓库采用混合许可证。原创 RC_lixvo 文件使用根目录的 BSD-3-Clause。FAST-LIO2、Livox 接口、BTC、Scan Context++ 和仿真资源分别遵守 `THIRD_PARTY.md` 中的上游许可证。默认构建编译 BTC 和 Scan Context++，与当前导航测试流程一致。分发或商业使用前需要确认 BTC 授权并接受 SC++ 的 CC BY-NC-SA 4.0 条款。只需 legacy 特征时，可使用 `-DWITH_RESTRICTED_DESCRIPTORS=OFF`。
+
 空图模式通过 `--map online` 启动。首张有效子图建立地图原点，前端里程计连接关键帧，局部配准和确认回环逐步约束地图。在线点云和全局轨迹随图更新。程序退出时保存本轮地图。自动稳定地图验收需要多次独立回访证据，单次驾驶的回环数量不能代替验收。
 
 ## 环境与首次构建
@@ -34,7 +36,8 @@ GTSAM iSAM2 Pose3 位姿图
 source /opt/ros/jazzy/setup.zsh
 python3 -m pip install mujoco glfw numpy
 bash tools/build_frontend.sh
-cmake -S . -B build -DWITH_ROS2=ON -DPython3_EXECUTABLE=/usr/bin/python3 \
+cmake -S . -B build -DWITH_ROS2=ON -DWITH_RESTRICTED_DESCRIPTORS=ON \
+  -DPython3_EXECUTABLE=/usr/bin/python3 \
   -DCMAKE_INSTALL_PREFIX="$PWD/build/install" -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 cmake --install build

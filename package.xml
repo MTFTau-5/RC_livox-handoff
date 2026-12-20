@@ -3,7 +3,7 @@
   <name>rc_lixvo</name><version>0.1.0</version>
   <description>Small indoor submaps and GTSAM pose graph for FAST-LIO2</description>
   <maintainer email="maintainer@example.invalid">RC_lixvo</maintainer>
-  <license>TODO</license>
+  <license>BSD-3-Clause</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>rclcpp</depend><depend>nav_msgs</depend><depend>sensor_msgs</depend>
   <depend>tf2_ros</depend><depend>std_srvs</depend><depend>eigen</depend><depend>gtsam</depend><depend>boost</depend>

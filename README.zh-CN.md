@@ -39,6 +39,12 @@ RC_livox-handoff/
 
 仓库提交包含源码、文档、测试与仿真资源；`build*/`、地图快照和运行日志等本地产物由 `.gitignore` 排除。
 
+## 许可证模型
+
+本项目原创的 RC_lixvo 源码、配置、测试和文档使用根目录 [LICENSE](LICENSE) 中的 BSD-3-Clause。仓库是混合许可证发布，收录或改编的第三方组件仍使用各自上游许可证，详情见 [THIRD_PARTY.md](THIRD_PARTY.md) 和 `LICENSES/`。
+
+导航项目默认构建 BTC 和 Scan Context++，与当前测试流程保持一致。BTC 固定版本没有找到上游许可证，SC++ 适配版本采用 CC BY-NC-SA 4.0。分发或商业使用包含这些模块的版本前，应保留第三方声明并取得必要授权。只需要 legacy 特征时，可使用 `-DWITH_RESTRICTED_DESCRIPTORS=OFF`。
+
 ## 仿真结果
 
 **2026-12-19，空图在线建图 + ESKF，无码盘**
@@ -64,7 +70,8 @@ cd RC_livox-handoff
 source /opt/ros/jazzy/setup.bash
 python3 -m pip install mujoco glfw numpy
 bash tools/build_frontend.sh
-cmake -S . -B build -DWITH_ROS2=ON -DPython3_EXECUTABLE=/usr/bin/python3 \
+cmake -S . -B build -DWITH_ROS2=ON -DWITH_RESTRICTED_DESCRIPTORS=ON \
+  -DPython3_EXECUTABLE=/usr/bin/python3 \
   -DCMAKE_INSTALL_PREFIX="$PWD/build/install" -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 cmake --install build
@@ -144,7 +151,8 @@ ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
 ```sh
 source /opt/ros/jazzy/setup.zsh
 bash tools/build_frontend.sh
-cmake -S . -B build -DWITH_ROS2=ON -DPython3_EXECUTABLE=/usr/bin/python3 \
+cmake -S . -B build -DWITH_ROS2=ON -DWITH_RESTRICTED_DESCRIPTORS=OFF \
+  -DPython3_EXECUTABLE=/usr/bin/python3 \
   -DCMAKE_INSTALL_PREFIX="$PWD/build/install" -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 cmake --install build
@@ -158,9 +166,9 @@ build/lixvo_windows
 
 只编译算法库、命令行工具和 C++ 测试时可用 `cmake -S . -B build-core -DWITH_ROS2=OFF` 和 `cmake --build build-core -j4`。修改 `config/` 或 `launch/` 后重新执行 `cmake --install build`，launch 读取安装目录中的配置。直接调试后端可运行 `build/lixvo_node --ros-args --params-file config/indoor.yaml`。
 
-BTC 与 SC++ 参考源码已放在 `third_party/`，常规构建可离线完成，算法库也需要 PCL 的 common 和 kdtree。运行时无需 MATLAB、Octave、ROS 1 或 Ceres。可选的 `python3 tools/fetch_descriptors.py` 会联网检查固定提交的 Git 文件哈希并补齐缺少的文件。上游版本、许可和改动见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+BTC 与 SC++ 参考源码仍放在 `third_party/`，默认构建会编译它们，算法库需要 PCL 的 common 和 kdtree。若要使用不含这两个模块的 legacy 构建，可设置 `-DWITH_RESTRICTED_DESCRIPTORS=OFF`。默认运行时无需 MATLAB、Octave、ROS 1 或 Ceres。可选的 `python3 tools/fetch_descriptors.py` 会联网检查固定提交的 Git 文件哈希并补齐缺少的文件。上游版本、许可和改动见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
-`#include "btc_core.h"` 引用的是本项目的 BTC 适配头文件。首次运行上面的 `cmake -S . -B build ...` 配置命令时，`tools/btc_core.py` 会根据官方 `btc.h` 和 `btc.cpp` 生成 `build/btc/btc_core.h` 和 `build/btc/btc_core.cpp`。无需手动复制文件。CMake 目标通过 `target_link_libraries(你的目标 PRIVATE btc_core)` 同时获得头文件搜索路径和实现。VS Code 默认读取 `build/compile_commands.json`，若使用其他构建目录，请同步修改 `.vscode/c_cpp_properties.json` 的 `compileCommands` 路径。
+默认构建会生成 `build/btc/btc_core.h` 和 `build/btc/btc_core.cpp`，`#include "btc_core.h"` 引用的是本项目的 BTC 适配头文件。若使用 `-DWITH_RESTRICTED_DESCRIPTORS=OFF`，则不会生成该文件，节点必须设置 `legacy_features: true`。VS Code 默认读取 `build/compile_commands.json`，若使用其他构建目录，请同步修改 `.vscode/c_cpp_properties.json` 的 `compileCommands` 路径。
 
 ### 保存与跨运行定位
 
@@ -174,7 +182,7 @@ ros2 launch rc_lixvo indoor.launch.py load_map:="$PWD/arena.map" save_path:="$PW
 
 保存服务返回排队结果，后台线程按一致版本写临时文件并重命名。地图含会话与节点、局部点云、支持帧时间、特征、稳定观测、词典、窗口与匹配配置、因子及优化位姿。导出按各节点优化位姿变换点云，再体素合并。加载时复用文件中的窗口和特征配置，重建检索键和倒排索引。使用 Boost 二进制格式，只加载可信、架构及序列化版本兼容的文件。设备驱动、外参、滤波参数需与录包另行归档。
 
-**启用新特征请新建地图**。`legacy_features: false` 为默认值，节点启动时打印 `BTC z50 + Scan Context++`。读取 `LIXVO1-body-r4z16` 旧地图会自动沿用旧提取器，重新保存为 `LIXVO2-body-scBTC` 容器时仍保留旧模式。新旧词典分别标记为 `LIXVO2-BTC-z50`、`LIXVO1-r4z16`，不能混用。切换编码后如需 BoW，请用对应模式的地图重新训练。
+**启用新特征请新建地图**。默认构建使用 `legacy_features: false`，节点启用 `BTC z50 + Scan Context++`。使用 `-DWITH_RESTRICTED_DESCRIPTORS=OFF` 的 legacy 构建时必须设置 `legacy_features: true`。读取 `LIXVO1-body-r4z16` 旧地图会自动沿用旧提取器，重新保存为 `LIXVO2-body-scBTC` 容器时仍保留旧模式。新旧词典分别标记为 `LIXVO2-BTC-z50`、`LIXVO1-r4z16`，不能混用。切换编码后如需 BoW，请用对应模式的地图重新训练。
 
 首次加载旧地图时，局部里程计继续输出。两次独立子图验证通过后，撤销本次运行的临时先验，用跨会话相对位姿因子接入旧图。之后继续优化旧图和新节点。未对齐前不发布全局定位，也不能通过保存服务写出混合地图。旧地图若有漂移，定位会继承所匹配区域的误差。
 

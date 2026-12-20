@@ -229,11 +229,14 @@ void mapping() {
   auto old = Snapshot::load(path);
   std::filesystem::remove(path);
   CHECK(old.version == slam.snapshot().version && !old.fused().empty());
-  CHECK(!old.config.legacy && old.config.btcPlanes == cfg.btcPlanes);
+  CHECK(old.config.legacy == (LIXVO_HAS_RESTRICTED_DESCRIPTORS == 0) &&
+        old.config.btcPlanes == cfg.btcPlanes);
+#if LIXVO_HAS_RESTRICTED_DESCRIPTORS
   CHECK(old.nodes.front().features.context.pc.front().invariant ==
         slam.snapshot().nodes.front().features.context.pc.front().invariant);
   CHECK(old.nodes.front().features.context.cc.back().bins ==
         slam.snapshot().nodes.front().features.context.cc.back().bins);
+#endif
   Slam next(std::move(old));
   CHECK(!next.correction());
   Pose z = pose(.3, -.6, M_PI / 2);

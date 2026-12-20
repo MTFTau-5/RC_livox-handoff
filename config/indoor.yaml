@@ -13,6 +13,8 @@ lixvo:
     voxel_m: 0.07
     key_distance_m: 0.45
     key_turn_rad: 0.35
+    # The navigation default uses BTC + Scan Context++. Set true only for the
+    # explicit legacy build configured with WITH_RESTRICTED_DESCRIPTORS=OFF.
     legacy_features: false
     btc_planes: 5
     btc_min_occupied: 6
