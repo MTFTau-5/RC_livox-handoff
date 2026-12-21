@@ -351,6 +351,13 @@ bool Slam::process(Submap s) {
         if (!m)
           continue;
         Pose estimate = old.global * m->z;
+        const bool crossHeight = std::abs(estimate.translation().z() -
+                                          old.global.translation().z()) > .25;
+        // Point-to-plane ICP may complete a loop after BTC triangle matching
+        // fails. Keep that fallback only when its support is strong enough.
+        if (m->inliers == 0 &&
+            (m->overlap < (crossHeight ? .60 : .68) || m->rms > .025))
+          continue;
         // Repeated structures can agree in two windows yet require an impossible
         // jump in the current trajectory. Allow more drift for longer revisits.
         // Never compare odometry origins across independent sessions.
@@ -422,8 +429,11 @@ bool Slam::process(Submap s) {
       auto m = verify({}, previous.map.cloud, {}, s.cloud, cfg, seed);
       if (m) {
         Pose change = seed.inverse() * m->z;
-        if (change.translation().norm() < .12 && angle(change) < .06)
-          edges.push_back({i, j, m->z, .04, .10});
+        // The sequential ESKF/LIO factors carry the coordinate prior. Accept
+        // local ICP only inside a tight innovation gate and give it less graph
+        // weight so it cannot pull the trajectory away from that prior.
+        if (change.translation().norm() < .07 && angle(change) < .04)
+          edges.push_back({i, j, m->z, .10, .10});
       }
       break;
     }

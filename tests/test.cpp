@@ -138,6 +138,15 @@ void registration() {
         << std::endl;
     CHECK(m && (m->z.translation() - z.translation()).norm() < .04 && angle(z.inverse() * m->z) < .02);
   }
+  {
+    Pose z = pose(.26, .12, .32);
+    auto q = scan(2 * second, z);
+    Pose prior = z * pose(.03, -.02, .01);
+    auto seeded = verify(f, s.cloud, extract(q, c), q.cloud, c, prior);
+    CHECK(seeded && seeded->inliers >= 4 &&
+          (seeded->z.translation() - z.translation()).norm() < .04 &&
+          angle(z.inverse() * seeded->z) < .02);
+  }
   // Repeatable partial scans, with independent point dropout and 1 cm range noise.
   std::mt19937 rng(17);
   std::normal_distribution<double> noise(0, .01);

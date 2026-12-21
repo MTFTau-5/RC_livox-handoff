@@ -24,6 +24,8 @@ GTSAM iSAM2 Pose3 位姿图
 
 本仓库采用混合许可证。原创 RC_lixvo 文件使用根目录的 BSD-3-Clause。FAST-LIO2、Livox 接口、BTC、Scan Context++ 和仿真资源分别遵守 `THIRD_PARTY.md` 中的上游许可证。默认构建编译 BTC 和 Scan Context++，与当前导航测试流程一致。分发或商业使用前需要确认 BTC 授权并接受 SC++ 的 CC BY-NC-SA 4.0 条款。只需 legacy 特征时，可使用 `-DWITH_RESTRICTED_DESCRIPTORS=OFF`。
 
+回环验证先用 BTC 三角对应；完整三角匹配失败时，也会用 ESKF/LIO 相对位姿先验筛选 BTC 角点对应，再由点云几何验证。纯 ICP 回环设有更高重叠率门限。跨高度回环使用较大的因子协方差。局部 ICP 以 ESKF 预测位姿作初值，并经过更紧的创新门限，图中保持低于连续 ESKF/LIO 约束的权重。
+
 空图模式通过 `--map online` 启动。首张有效子图建立地图原点，前端里程计连接关键帧，局部配准和确认回环逐步约束地图。在线点云和全局轨迹随图更新。程序退出时保存本轮地图。自动稳定地图验收需要多次独立回访证据，单次驾驶的回环数量不能代替验收。
 
 ## 环境与首次构建

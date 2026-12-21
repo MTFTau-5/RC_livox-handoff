@@ -25,9 +25,10 @@ void Graph::update(std::vector<Node> &nodes, std::vector<Edge> &edges, bool rebu
     const auto &e = edges[k];
     if (!e.active)
       continue;
+    const bool crossHeight = e.loop && std::abs(e.z.translation().z()) > .25;
     gtsam::Vector6 sigma;
-    sigma.head<3>().setConstant(e.rotation);
-    sigma.tail<3>().setConstant(e.position);
+    sigma.head<3>().setConstant(crossHeight ? .06 : e.rotation);
+    sigma.tail<3>().setConstant(crossHeight ? .14 : e.position);
     gtsam::SharedNoiseModel noise = gtsam::noiseModel::Diagonal::Sigmas(sigma);
     if (e.loop || e.localRegistration()) {
       loop |= e.loop;

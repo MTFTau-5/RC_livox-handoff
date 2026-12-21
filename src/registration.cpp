@@ -43,6 +43,39 @@ std::vector<Hypothesis> hypotheses(const Features &a, const Features &b, double 
   out.resize(n);
   return out;
 }
+std::vector<Pair> priorPairs(const Features &a, const Features &b, const Pose &prior,
+                             double diceThreshold) {
+  struct Candidate {
+    int left, right;
+    double descriptor, distance;
+  };
+  std::vector<Candidate> candidates;
+  for (int j = 0; j < int(b.keys.size()); ++j) {
+    const Vec predicted = prior * b.keys[j].p;
+    for (int i = 0; i < int(a.keys.size()); ++i) {
+      const double similarity = dice(a.keys[i].bits, b.keys[j].bits);
+      if (similarity < diceThreshold)
+        continue;
+      const double distance = (a.keys[i].p - predicted).norm();
+      if (distance <= .60)
+        candidates.push_back({i, j, similarity, distance});
+    }
+  }
+  std::sort(candidates.begin(), candidates.end(), [](const Candidate &l, const Candidate &r) {
+    if (l.descriptor != r.descriptor)
+      return l.descriptor > r.descriptor;
+    return l.distance < r.distance;
+  });
+  std::set<int> left, right;
+  std::vector<Pair> pairs;
+  for (const auto &candidate : candidates)
+    if (!left.count(candidate.left) && !right.count(candidate.right)) {
+      left.insert(candidate.left);
+      right.insert(candidate.right);
+      pairs.emplace_back(candidate.left, candidate.right);
+    }
+  return pairs;
+}
 Pose fit(const Features &a, const Features &b, const std::vector<Pair> &pairs) {
   Vec ca = Vec::Zero(), cb = Vec::Zero();
   for (auto [i, j] : pairs) {
@@ -259,6 +292,39 @@ std::optional<Match> verify(const Features &a, const Cloud &target, const Featur
     if (Eigen::SelfAdjointEigenSolver<Mat>(scatter).eigenvalues()[1] < .1 * in.size())
       continue;
     solutions.push_back({fit(a, b, in), int(in.size()), err});
+  }
+  // BTC corners can survive partial occlusion even when a complete matching
+  // triangle does not. The odometry prior narrows candidate pairs, then the
+  // fitted pose and point-to-plane check still have to agree independently.
+  if (initial) {
+    for (double threshold : {cfg.minDice, std::max(.35, cfg.minDice - .15)}) {
+      auto pairs = priorPairs(a, b, *initial, threshold);
+      if (pairs.size() < 4)
+        continue;
+      Pose z = fit(a, b, pairs);
+      Pose delta = initial->inverse() * z;
+      if (delta.translation().norm() > .25 || angle(delta) > .12)
+        continue;
+      std::vector<Pair> in;
+      for (auto [i, j] : pairs)
+        if ((a.keys[i].p - z * b.keys[j].p).norm() < .18)
+          in.emplace_back(i, j);
+      if (in.size() < 4 || in.size() < .12 * std::min(a.keys.size(), b.keys.size()))
+        continue;
+      Mat scatter = Mat::Zero();
+      Vec center = Vec::Zero();
+      for (auto [i, j] : in)
+        center += a.keys[i].p;
+      center /= in.size();
+      for (auto [i, j] : in) {
+        Vec p = a.keys[i].p - center;
+        scatter += p * p.transpose();
+      }
+      if (Eigen::SelfAdjointEigenSolver<Mat>(scatter).eigenvalues()[1] < .1 * in.size())
+        continue;
+      solutions.push_back({fit(a, b, in), int(in.size()), 0});
+      break;
+    }
   }
   std::sort(solutions.begin(), solutions.end(),
             [](auto &l, auto &r) { return l.count != r.count ? l.count > r.count : l.error < r.error; });
