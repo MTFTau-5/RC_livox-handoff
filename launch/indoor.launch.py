@@ -15,6 +15,7 @@ def generate_launch_description():
         DeclareLaunchArgument('frontend', default_value='true'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('external_imu', default_value='false'),
+        DeclareLaunchArgument('global_odom_source', default_value='eskf'),
         DeclareLaunchArgument('load_map', default_value=''),
         DeclareLaunchArgument('stable_map_path', default_value=''),
         DeclareLaunchArgument('save_path', default_value='lixvo.map'),
@@ -26,6 +27,8 @@ def generate_launch_description():
              parameters=[PathJoinSubstitution([config, 'config', 'indoor.yaml']),
                          {'use_sim_time': use_sim,
                           'use_external_imu': ParameterValue(LaunchConfiguration('external_imu'), value_type=bool),
+                          'global_odom_source': ParameterValue(LaunchConfiguration('global_odom_source'),
+                                                               value_type=str),
                           'load_map': ParameterValue(LaunchConfiguration('load_map'), value_type=str),
                           'stable_map_path': ParameterValue(LaunchConfiguration('stable_map_path'), value_type=str),
                           'save_path': ParameterValue(LaunchConfiguration('save_path'), value_type=str)}])

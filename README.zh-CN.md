@@ -4,7 +4,7 @@
 
 [English README](README.md)
 
-本项目面向 ROS 2 Jazzy、Livox MID-360 的小场地在线建图与基于先验地图的重定位。系统由官方 FAST-LIO2 前端、可选 15 状态 ESKF、BTC + Scan Context++ 场景检索、几何验证和 GTSAM iSAM2 Pose3 后端组成，并附带 MuJoCo + RViz2 键盘仿真及 RC 2027 场地资源。
+本项目面向 ROS 2 Jazzy、Livox MID-360 的小场地在线建图与基于先验地图的重定位。系统由官方 FAST-LIO2 前端、可选 15 状态 ESKF、并行固定时滞 IMU 预积分优化器、BTC + Scan Context++ 场景检索、几何验证和 GTSAM iSAM2 Pose3 后端组成，并附带 MuJoCo + RViz2 键盘仿真及 RC 2027 场地资源。
 
 - **默认输入**：MID-360 点云与雷达内置 IMU；已有 FAST-LIO2 输出时可只运行后端。
 - **可选融合**：外置 M-G365 IMU 与三轮码盘，默认关闭。
@@ -45,20 +45,21 @@ RC_livox-handoff/
 
 导航项目默认构建 BTC 和 Scan Context++，与当前测试流程保持一致。BTC 固定版本没有找到上游许可证，SC++ 适配版本采用 CC BY-NC-SA 4.0。分发或商业使用包含这些模块的版本前，应保留第三方声明并取得必要授权。只需要 legacy 特征时，可使用 `-DWITH_RESTRICTED_DESCRIPTORS=OFF`。
 
-## 仿真结果
+## 最近一次仿真结果
 
-**2026-12-19，空图在线建图 + ESKF，无码盘**
+**2026-12-21，空图在线建图 + ESKF 与 Local Opt，无码盘**
 
-选定会话：`build/drive/20261219_181437_658425/run_07_east`。轨迹记录 234.495 s，后端日志末端里程为 196.47 m；最终完整快照包含 **450 个节点、825 个因子、49 条成功回环记录**，并已生成 `run_07_east.stable.map` 稳定地图。
+运行目录为 `build/drive/20261221_215827_211606/run_01_east`。仿真驾驶持续 **267.495 s**，后端记录里程 **425.16 m**。退出时保存了 **625 个节点、1,056 个因子和 51 条成功回环**，并写出完整地图与稳定地图快照。
 
-下表按 `run_07_east.csv` 中的 `source` 分组，对全程有效输出相对仿真真值计算。RMSE 为均方根误差。
+下表使用 `run_01_east.csv` 中全部有效输出，相对 MuJoCo 真值计算。RMSE 为均方根误差。
 
 | 输出 | 样本数 | 平面 RMSE | 最大平面误差 | 高度 RMSE | 航向 RMSE |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Local ESKF / 局部里程计 | 46,820 | 4.29 cm | 16.47 cm | 2.28 cm | 0.251° |
-| Global iSAM2 / 全局优化 | 46,620 | 6.63 cm | 20.70 cm | 1.67 cm | 0.515° |
+| Local ESKF / 局部里程计 | 53,420 | **5.96 cm** | **14.61 cm** | **1.99 cm** | **0.140°** |
+| Local Opt / 固定时滞优化 | 53,380 | **5.96 cm** | **14.62 cm** | **1.99 cm** | **0.139°** |
+| Global iSAM2 / 全局优化 | 53,220 | **5.99 cm** | **15.79 cm** | **2.90 cm** | **0.322°** |
 
-这次结果来自仿真。原始 CSV、地图和日志保留在生成机器的运行目录中，不进入源码提交。当前 `ctest --test-dir build --output-on-failure` 结果为 **4/4 项测试通过**。
+后端日志记录到 1 次 gap 事件，末尾 CSV 输出仍保持 5 ms 采样间隔。CSV、SVG、地图和 ROS 日志保留在本机的 `build/drive/` 运行目录中，该目录由 Git 忽略。以上是仿真指标，不能代表实机精度。运行 `ctest --test-dir build --output-on-failure` 检查代码和底盘运动模型。
 
 ## 快速开始
 
@@ -86,6 +87,10 @@ ctest --test-dir build --output-on-failure
 bash tools/drive.sh --root "$PWD/handoff/assets" --map online --fusion eskf
 ```
 
+运行 `bash tools/drive.sh --root "$PWD/handoff/assets" --check-contact` 可在无界面模式下测试围墙附近的刹车和转向。测试从空图起步，使用模拟 G365，不接码盘，全局图采用 Local Opt 位姿。三路输出的平面误差都应在 0.30 m 以内。CSV、SVG 和图快照保存在 `build/drive/`。
+
+修改仓库中的 FAST-LIO2 源码后，运行 `bash tools/build_frontend.sh` 重新编译前端。室内配置使用 0.15 m 地图体素，拟合平面时第五个邻点最远为 0.30 m。断帧后继续用 IMU 传播，直到降采样点数达到 50 才恢复激光更新。更换场地或接入实机后，需用实测数据复核这两个参数。
+
 实机启动 / Start with a configured Livox ROS 2 driver：
 
 ```sh
@@ -100,14 +105,18 @@ MID-360 point cloud + built-in IMU / 点云与内置 IMU
        Official FAST-LIO2 / 官方前端
                     ↓
      Deskewed cloud + local odometry / 去畸变点云与局部里程计
-                    ↓
-       Optional ESKF / 可选外置 IMU 与轮速融合
-                    ↓
- Sliding windows + BTC + SC++ + geometric checks / 滑窗、检索与几何确认
-                    ↓
-          GTSAM iSAM2 Pose3 graph / 位姿图优化
-                    ↓
- Global pose + map cloud + map → odom / 全局位姿、点云与坐标修正
+                    ├── FAST-LIO2 pose + optional M-G365 IMU
+                    │                   ↓
+                    │       15-state ESKF / 15 状态 ESKF
+                    │         ├── /lixvo/odom → Local ICP + BTC + SC++
+                    │         │                          ↓
+                    │         │                   GTSAM iSAM2 全局图
+                    │         └── 2 s IMU preintegration + Schur marginalization
+                    │                              ↓
+                    │                     /lixvo/local_opt
+                    └──────────────────────────────┘
+                                   ↓
+                       Global pose + map cloud
 ```
 
 ## 详细文档
@@ -212,12 +221,14 @@ build/lixvo_node --ros-args --params-file config/indoor.yaml \
 | `/cloud_registered_body` | `sensor_msgs/msg/PointCloud2` | 已去畸变的 `body` 点云，连续小端 FLOAT32 XYZ。不可直接替换成世界系 `/cloud_registered` |
 | `/mg365/imu` | `sensor_msgs/msg/Imu` | 可选，rad/s、m/s²，静止且水平时机体 z 轴比力约 +9.80665 |
 | `/wheel_states` | `sensor_msgs/msg/JointState` | 可选，`velocity` 恰好 3 项，按配置行顺序给原始角速度 rad/s |
-| `/lixvo/odom`、`/lixvo/global` | `nav_msgs/msg/Odometry` | 分别在 `odom` 和 `map` 下发布位置和姿态。消息中的速度与协方差尚未填充，不应用作有效观测 |
+| `/lixvo/odom`、`/lixvo/local_opt`、`/lixvo/global` | `nav_msgs/msg/Odometry` | 分别发布 ESKF 局部位姿、固定时滞 IMU 预积分优化位姿和 GTSAM 全局位姿。`local_opt` 当前只发布优化位姿，其余话题速度字段沿用 ESKF 传播值，协方差字段未填充 |
 | `/tf` | `map → odom → lixvo_body` | `lixvo_body` 与 FAST-LIO2 的 `body` 同一参考点，使用单独名称避免 TF 多父节点 |
 
 `config/indoor.yaml` 按 RC 模型将 `lio_mount_rpy_deg` 设为 `[45.0, 0.0, 90.0]`。依次填写横滚、俯仰、偏航，旋转矩阵为 `Rz Ry Rx`，将 FAST-LIO2 的 IMU 轴向转到车体轴向。假设底盘水平起步，点云和相对位姿都做转换，参考点仍在 IMU。底盘中心另需平移外参。已调平且与车体轴向一致的输入应设为 `[0.0, 0.0, 0.0]`。改变坐标约定后请重新建图。雷达与内置 IMU 间的外参留在前端独立配置。
 
 `imu_to_body` 是行优先的 3×3 旋转矩阵。默认单位阵只适用于轴向一致、参考点重合的情况。当前外层 ESKF 假设局部坐标系 z 轴向上、初速度为零。IMU 安装存在明显杆臂时需先将加速度补偿到机体参考点。ESKF 使用位置、速度、姿态、陀螺和加计偏置共 15 维误差状态，保留约 2 s 历史，按观测时间插入并重放后续 IMU 和观测。超过 100 ms 的 IMU 间断会触发重新初始化。当前噪声是初始估计，需用实测创新和轨迹校准。
+
+启用外置 IMU 时还会并行发布 `/lixvo/local_opt`。它在约 2 秒固定时滞窗口中联合优化位姿、速度和 IMU 零偏。相邻 FAST-LIO 时刻之间使用外置 IMU 原始样本构造 Combined IMU 预积分因子，FAST-LIO 位姿因子使用 Huber 鲁棒核。旧状态通过线性化因子图的 Schur 补消元，生成保留位姿、速度和零偏完整联合协方差的边缘先验。ESKF 始终通过 `/lixvo/odom` 发布。参数 `global_odom_source` 默认为 `eskf`，设为 `local_opt` 后局部 ICP 与全局 GTSAM 图都使用固定时滞优化位姿。驾驶仿真可运行 `bash tools/drive.sh --map online --fusion eskf --global-odom local_opt`，CSV 中仍同时记录 `local`、`local_opt` 和 `global`，可用于比较两种全局图输入。`local_opt` 话题只输出优化位姿，速度和零偏仅保留在优化状态中。预积分噪声仍需根据 M-G365 实测数据校准。
 
 将来需要三轮码盘时，在 `config/indoor.yaml` 中设置 `use_wheels: true` 并开启外层 IMU。提供 `wheel_radii` 三项半径（米）、`wheel_sigma` 轮缘线速度标准差（m/s）和 `wheel_geometry` 九项行优先数据。测量轮位于机体 `(x,y)`，滚动方向为 `a`，对应行是 `[cos(a), sin(a), x*sin(a)-y*cos(a)]`。三行乘以 `[vx,vy,wz]` 得轮缘速度，允许横移。启动时检查满秩和条件数。只接受已落入 IMU 历史范围的轮速。未提供硬件几何时保持关闭。
 
@@ -300,7 +311,7 @@ bash tools/drive.sh --save-snapshot
 | `R` | 从当前起点重置 |
 | `Esc` | 退出 |
 
-切到 RViz2 或其他窗口时，驾驶临时暂停，切回 MuJoCo 自动恢复。只有用 `P` 手动暂停时才需再按 `P`。关闭 RViz2 不会结束仿真。按 `Esc` 退出，估计轨迹和误差 CSV 保存在 `build/drive/时间戳/` 目录。
+切到 RViz2 或其他窗口时，驾驶临时暂停，切回 MuJoCo 自动恢复。只有用 `P` 手动暂停时才需再按 `P`。关闭 RViz2 不会结束仿真。按 `Esc` 退出或按 `R` 开始新一轮时，程序会在 CSV 旁生成同名 `.svg` 图片，叠加真值、局部里程计、全局优化和可用的 `local_opt` 轨迹，并绘制平面、偏航和高度误差。估计轨迹与误差 CSV 也保存在 `build/drive/时间戳/` 目录。
 
 RViz2 用 `/drive/reference` 显示已有地图，用 `/drive/hits` 显示每帧射线命中的点，通过 `/drive/traces` 分色显示雷达安装位置的真值、`/lixvo/odom` 与 `/lixvo/global`。根据底盘运动和安装外参计算的模拟 IMU 与带时间戳的 MID-360 `CustomMsg` 接到实际 FAST-LIO2 节点。用 `bash tools/drive.sh --check` 可自动短跑后退出。
 

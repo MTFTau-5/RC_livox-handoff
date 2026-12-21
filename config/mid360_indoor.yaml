@@ -24,6 +24,8 @@
             scan_rate: 10
 
         mapping:
+            min_recovery_points: 50  # Downsampled returns required after a scan dropout.
+            max_neighbor_distance: 0.30  # Fifth neighbour within two 0.15 m map voxels.
             acc_cov: 0.1
             gyr_cov: 0.1
             b_acc_cov: 0.0001

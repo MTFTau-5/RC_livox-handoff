@@ -27,9 +27,18 @@ void Graph::update(std::vector<Node> &nodes, std::vector<Edge> &edges, bool rebu
       continue;
     const bool crossHeight = e.loop && std::abs(e.z.translation().z()) > .25;
     gtsam::Vector6 sigma;
-    sigma.head<3>().setConstant(crossHeight ? .06 : e.rotation);
-    sigma.tail<3>().setConstant(crossHeight ? .14 : e.position);
-    gtsam::SharedNoiseModel noise = gtsam::noiseModel::Diagonal::Sigmas(sigma);
+    sigma.head<3>().setConstant(crossHeight ? std::max(.06, e.rotation) : e.rotation);
+    sigma.tail<3>().setConstant(crossHeight ? std::max(.14, e.position) : e.position);
+    gtsam::SharedNoiseModel noise;
+    Eigen::LLT<Mat6> covarianceCheck(e.covariance);
+    if (e.covariance.allFinite() && covarianceCheck.info() == Eigen::Success) {
+      Mat6 scale = Mat6::Zero();
+      scale.diagonal().head<3>().setConstant(sigma.head<3>().mean());
+      scale.diagonal().tail<3>().setConstant(sigma.tail<3>().mean());
+      const Mat6 covariance = scale * e.covariance * scale;
+      noise = gtsam::noiseModel::Gaussian::Covariance(covariance);
+    } else
+      noise = gtsam::noiseModel::Diagonal::Sigmas(sigma);
     if (e.loop || e.localRegistration()) {
       loop |= e.loop;
       noise =

@@ -17,6 +17,7 @@ import time
 import glfw
 import mujoco as mj
 import numpy as np
+from plot_telemetry import plot_telemetry
 from robot import (Field, STARTS, BODY_TO_IMU, OFFSET, HEIGHT, GROUND, RISE, LANDING,
                    WHEEL_GEOMETRY, WHEEL_RADII, chassis)
 
@@ -47,11 +48,12 @@ def stop(procs, timeout=20):
 
 
 class Session:
-    def __init__(self, output, map_name, blind, fusion):
+    def __init__(self, output, map_name, blind, fusion, global_odom_source):
         self.output = output
         self.map_name = map_name
         self.blind = blind
         self.fusion = fusion
+        self.global_odom_source = global_odom_source
         self.workers = []
         self.log = (output/'session.log').open('a')
         self.rviz = None
@@ -82,11 +84,22 @@ class Session:
                 self.loop_line = f'Last  {match[1]} -> {match[2]}'
 
     def stop_workers(self):
+        had_workers = bool(self.workers)
         stop(self.workers)
         self.read_node_log()
         self.workers.clear()
+        if had_workers and hasattr(self, 'telemetry'):
+            try:
+                plot = plot_telemetry(self.telemetry)
+                if plot:
+                    print(f'Telemetry plot: {plot}', flush=True)
+                    print(f'Telemetry plot: {plot}', file=self.log, flush=True)
+            except (OSError, ValueError, KeyError, csv.Error) as exc:
+                message = f'Could not generate telemetry plot for {self.telemetry}: {exc}'
+                print(message, flush=True)
+                print(message, file=self.log, flush=True)
 
-    def start(self, start):
+    def start(self, start, *, rviz=True):
         self.stop_workers()
         self.ready = False
         self.status = {}
@@ -98,7 +111,8 @@ class Session:
         self.started = time.monotonic()
         self.telemetry = self.output/f'run_{self.index:02}_{start}.csv'
         print('Telemetry:', self.telemetry, flush=True)
-        print(f'--- {self.telemetry.stem} map={self.map_name} fusion={self.fusion} ---',
+        print(f'--- {self.telemetry.stem} map={self.map_name} fusion={self.fusion} '
+              f'global_odom={self.global_odom_source} ---',
               file=self.log, flush=True)
         if self.map_name == 'online':
             prior = ['-p', 'online_mapping:=true', '-p', 'save_on_exit:=true',
@@ -119,6 +133,7 @@ class Session:
         node = self.spawn([BUILD/'lixvo_node', '--ros-args', '--params-file',
                             ROOT/'config/indoor.yaml', *prior,
                             *sensors,
+                            '-p', f'global_odom_source:={self.global_odom_source}',
                             '-p', 'lio_mount_rpy_deg:=[45.0,0.0,90.0]'],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.workers.append(node)
@@ -131,7 +146,8 @@ class Session:
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.workers.append(self.bridge)
         os.set_blocking(self.bridge.stdout.fileno(), False)
-        self.open_rviz()
+        if rviz:
+            self.open_rviz()
 
     def open_rviz(self):
         if self.rviz is None:
@@ -165,6 +181,12 @@ class Session:
         self.log.close()
 
 
+def send_sweep(field, pipe, command):
+    samples, points = field.sweep(command)
+    pipe.write(struct.pack('<I', len(points))+samples.tobytes()+points.tobytes())
+    pipe.flush()
+
+
 class SweepWorker:
     """At most one scan in flight. Only the worker touches the live robot."""
     def __init__(self, field, pipe):
@@ -179,9 +201,7 @@ class SweepWorker:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='lidar-sweep')
 
     def send(self, command):
-        samples, points = self.field.sweep(command)
-        self.pipe.write(struct.pack('<I', len(points))+samples.tobytes()+points.tobytes())
-        self.pipe.flush()
+        send_sweep(self.field, self.pipe, command)
         return copy(self.field.robot)
 
     def poll(self):
@@ -331,7 +351,7 @@ class View:
         stats.append(f'LOOP SUCCESS  {session.loop_count}')
         if session.loop_line:
             stats.append(session.loop_line)
-        for i, name in [(1, 'ODOM'), (2, 'GLOBAL')]:
+        for i, name in [(1, 'ODOM'), (2, 'GLOBAL'), (3, 'LOCAL OPT')]:
             if i in session.status:
                 t, e, a, dz, nose = session.status[i]
                 stats.append(f'{name}  XY {100*e:.1f} cm   Yaw {a:+.1f} deg\n'
@@ -369,26 +389,72 @@ def check_ramp_localization(path, end):
         raise RuntimeError('Global localization outside ramp tolerances')
 
 
+def check_contact(root, output):
+    """Drive into the east corner, turn, reverse and stop without opening a GUI."""
+    field = Field(root, 'east', manual=True, eskf=True)
+    session = Session(output, 'online', False, 'eskf', 'local_opt')
+    commands = [(15, (0., 0., False)), (28, (3., 0., False)), (10, (3., -2., False)),
+                (5, (0., 0., True)), (35, (-3., 0., False)), (11, (0., 2., False)),
+                (32, (3., 0., False)), (15, (0., 0., True))]
+    try:
+        session.start('east', rviz=False)
+        while not session.ready:
+            session.poll()
+            time.sleep(.01)
+        for count, command in commands:
+            for _ in range(count):
+                session.poll()
+                send_sweep(field, session.bridge.stdin, command)
+                time.sleep(.08)
+        end = field.frame * .1
+        deadline = time.monotonic() + 3.
+        while min(session.status.get(i, (0.,))[0] for i in (1, 2, 3)) < end-.1:
+            session.poll()
+            if time.monotonic() > deadline:
+                raise RuntimeError('Missing final pose in contact test')
+            time.sleep(.01)
+    finally:
+        session.close()
+    with session.telemetry.open() as stream:
+        rows = list(csv.DictReader(stream))
+    for source in ('local', 'local_opt', 'global'):
+        data = [(float(r['t_s']), float(r['xy_m'])) for r in rows if r['source'] == source]
+        if not data or not np.isfinite(data).all():
+            raise RuntimeError(f'Invalid {source} telemetry')
+        t, xy = np.array(data).T
+        print(f'{source} peak XY error {xy.max():.3f} m')
+        if t[0] > 2. or np.diff(t).max(initial=0.) > .3 or xy.max() > .30:
+            raise RuntimeError(f'{source} lost tracking during contact test')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--start', choices=STARTS, default='east')
     parser.add_argument('--root', type=Path, default=Path.home()/'lidar_and_robot')
     parser.add_argument('--check', action='store_true', help='short scripted smoke test then exit')
+    parser.add_argument('--check-contact', action='store_true',
+                        help='headless east corner regression with online mapping, ESKF and Local Opt')
     parser.add_argument('--map', choices=[*MAPS, 'online'], default='ring',
                         help='use a prior survey or start a new online map')
     parser.add_argument('--blind', action='store_true', help='omit the odometry origin for cold start')
     parser.add_argument('--fusion', choices=('lio', 'eskf', 'wheels'), default='lio',
                         help='FAST-LIO2 alone, ESKF with simulated G365, or ESKF with G365 and encoders')
+    parser.add_argument('--global-odom', choices=('eskf', 'local_opt'), default='eskf',
+                        help='odometry source used by the global GTSAM graph')
     args = parser.parse_args()
+    if args.global_odom == 'local_opt' and args.fusion == 'lio':
+        parser.error('--global-odom local_opt requires --fusion eskf or wheels')
     output = BUILD/'drive'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     output.mkdir(parents=True)
     os.environ['ROS_LOG_DIR'] = str(output/'ros')
+    if args.check_contact:
+        return check_contact(args.root, output)
     if args.map != 'online':
         map_path = MAPS[args.map]
         if not map_path.is_file():
             raise FileNotFoundError(f'{map_path} missing. Use --map online to start without a survey.')
         subprocess.run([BUILD/'lixvo_map', 'export', map_path, output/'prior.ply'], check=True)
-    session = Session(output, args.map, args.blind, args.fusion)
+    session = Session(output, args.map, args.blind, args.fusion, args.global_odom)
     view = sweeps = None
     try:
         field = Field(args.root, args.start, manual=not args.check, eskf=args.fusion != 'lio')

@@ -2,6 +2,7 @@ lixvo:
   ros__parameters:
     use_external_imu: false
     use_wheels: false
+    global_odom_source: eskf
     # FAST-LIO IMU axes to level chassis axes. RC field xacro, tilted forward and up.
     lio_mount_rpy_deg: [45.0, 0.0, 90.0]
     # imu_to_body: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]

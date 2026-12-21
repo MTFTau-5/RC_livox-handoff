@@ -1,4 +1,5 @@
 #include "lixvo/slam.hpp"
+#include "lixvo/local_optimizer.hpp"
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
@@ -25,7 +26,11 @@ class Adapter : public rclcpp::Node {
   std::unique_ptr<Slam> slam;
   std::unique_ptr<Windows> windows;
   Filter filter;
-  bool imuMode = false, started = false;
+  LocalOptimizer localOptimizer;
+  std::optional<Pose> localOptCorrection;
+  std::optional<Time> lastImuTime;
+  bool imuMode = false, started = false, graphUsesLocalOpt = false;
+  std::string graphOdomSource = "eskf";
   std::deque<Imu> startup;
   std::map<Time, Pose> poses;
   std::map<Time, Points::ConstSharedPtr> clouds;
@@ -44,7 +49,7 @@ class Adapter : public rclcpp::Node {
   rclcpp::Subscription<Points>::SharedPtr cloudSub;
   rclcpp::Subscription<Inertial>::SharedPtr imuSub;
   rclcpp::Subscription<Wheels>::SharedPtr wheelSub;
-  rclcpp::Publisher<Odom>::SharedPtr local, global;
+  rclcpp::Publisher<Odom>::SharedPtr local, global, localOptimized;
   rclcpp::Service<Trigger>::SharedPtr saveService;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf;
   struct Input {
@@ -160,9 +165,11 @@ class Adapter : public rclcpp::Node {
             if (!edge.loop || !edge.active)
               continue;
             RCLCPP_INFO(get_logger(),
-                        "LOOP_SUCCESS from_node=%d to_node=%d translation=%.3f,%.3f,%.3f yaw=%.2fdeg",
+                        "LOOP_SUCCESS from_node=%d to_node=%d translation=%.3f,%.3f,%.3f "
+                        "yaw=%.2fdeg sigma_xyz=%.3f sigma_rot=%.3f",
                         edge.i, edge.j, edge.z.translation().x(), edge.z.translation().y(),
-                        edge.z.translation().z(), std::atan2(edge.z(1, 0), edge.z(0, 0)) * 180. / M_PI);
+                        edge.z.translation().z(), std::atan2(edge.z(1, 0), edge.z(0, 0)) * 180. / M_PI,
+                        edge.position, edge.rotation);
           }
           auto dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - time);
           RCLCPP_INFO(get_logger(),
@@ -233,9 +240,13 @@ class Adapter : public rclcpp::Node {
       c = correction;
     }
     if (c) {
-      send(*c, "map", "odom");
-      output(*c * p, global);
+      const Pose mapFromEskf =
+          graphUsesLocalOpt && localOptCorrection ? *c * *localOptCorrection : *c;
+      send(mapFromEskf, "map", "odom");
+      output(mapFromEskf * p, global);
     }
+    if (localOptCorrection)
+      output(*localOptCorrection * p, localOptimized);
   }
   void fuse() {
     if (!started && !future.empty() && !startup.empty()) {
@@ -278,8 +289,20 @@ class Adapter : public rclcpp::Node {
     while (!future.empty() && future.begin()->first <= filter.current().t) {
       auto [t, p] = *future.begin();
       future.erase(future.begin());
-      if (filter.lio(t, p))
-        poses[t] = *filter.at(t);
+      if (filter.lio(t, p)) {
+        const auto posterior = filter.stateAt(t);
+        Pose graphPose = posterior ? posterior->pose : p;
+        if (imuMode && posterior) {
+          if (auto optimized = localOptimizer.update(t, *posterior, p)) {
+            localOptCorrection = *optimized * posterior->pose.inverse();
+            graphPose = *optimized;
+          }
+        }
+        if (posterior)
+          poses[t] = graphUsesLocalOpt ? graphPose : posterior->pose;
+      } else
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "rejected duplicate, stale, or discontinuous FAST-LIO pose");
     }
     pair();
   }
@@ -289,6 +312,9 @@ class Adapter : public rclcpp::Node {
     startup.clear();
     future.clear();
     pendingWheels.clear();
+    lastImuTime.reset();
+    localOptimizer = LocalOptimizer{};
+    localOptCorrection.reset();
     poses.clear();
     clouds.clear();
   }
@@ -298,6 +324,15 @@ class Adapter : public rclcpp::Node {
     Imu sample{stamp(m.header), imuRotation * Vec(g.x, g.y, g.z), imuRotation * Vec(a.x, a.y, a.z)};
     if (!sample.gyro.allFinite() || !sample.accel.allFinite())
       return;
+    if (lastImuTime && sample.t <= *lastImuTime)
+      return;
+    if (lastImuTime && sample.t - *lastImuTime > 10000000)
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                           "external IMU timestamp gap %.1f ms",
+                           (sample.t - *lastImuTime) * 1e-6);
+    lastImuTime = sample.t;
+    if (imuMode)
+      localOptimizer.addImu(sample);
     if (!started) {
       if (!startup.empty() && startup.back().t >= sample.t)
         return;
@@ -455,6 +490,7 @@ public:
     tf = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
     local = create_publisher<Odom>("lixvo/odom", 10);
     global = create_publisher<Odom>("lixvo/global", 10);
+    localOptimized = create_publisher<Odom>("lixvo/local_opt", 10);
     odomSub = create_subscription<Odom>("/Odometry", 32, [this](Odom::ConstSharedPtr m) { onOdom(*m); });
     cloudSub = create_subscription<Points>(
         "/cloud_registered_body", rclcpp::SensorDataQoS(), [this](Points::ConstSharedPtr m) {
@@ -474,6 +510,12 @@ public:
           pair();
         });
     imuMode = declare_parameter("use_external_imu", false);
+    graphOdomSource = declare_parameter<std::string>("global_odom_source", "eskf");
+    if (graphOdomSource != "eskf" && graphOdomSource != "local_opt")
+      throw std::invalid_argument("global_odom_source must be 'eskf' or 'local_opt'");
+    graphUsesLocalOpt = graphOdomSource == "local_opt";
+    if (graphUsesLocalOpt && !imuMode)
+      throw std::invalid_argument("global_odom_source=local_opt requires use_external_imu=true");
     auto offset = [this](const std::string &name) -> Vec {
       auto v = declare_parameter<std::vector<double>>(name, {0., 0., 0.});
       if (v.size() != 3 || !Eigen::Map<const Vec>(v.data()).allFinite())
@@ -519,8 +561,13 @@ public:
         fuse();
       });
     }
-    RCLCPP_INFO(get_logger(), "Local odom: %s, wheels=%d | global: GTSAM iSAM2 Pose3",
-                imuMode ? "ESKF (M-G365 + FAST-LIO2)" : "FAST-LIO2", useWheels);
+    RCLCPP_INFO(get_logger(), "Local odom: %s, wheels=%d | global: GTSAM iSAM2 Pose3, source=%s",
+                imuMode ? "ESKF (M-G365 + FAST-LIO2)" : "FAST-LIO2", useWheels,
+                graphOdomSource.c_str());
+    if (imuMode)
+      RCLCPP_INFO(get_logger(),
+                  "Additional local fusion: 2s GTSAM fixed-lag IMU preintegration with "
+                  "Schur covariance marginalization; ESKF remains on /lixvo/odom");
     saveService = create_service<Trigger>(
         "lixvo/save", [this](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
           std::lock_guard<std::mutex> lock(mutex);

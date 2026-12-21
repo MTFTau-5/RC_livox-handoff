@@ -60,7 +60,7 @@ void Filter::start(Time t, const Pose &pose, Imu first) {
   history.push_back({first, x, {}, {}});
 }
 bool Filter::predict(Imu m) {
-  if (history.empty() || m.t <= current().t || m.t - current().t > 100000000 || !m.gyro.allFinite() ||
+  if (history.empty() || m.t <= current().t || m.t - current().t > 30000000 || !m.gyro.allFinite() ||
       !m.accel.allFinite())
     return false;
   history.push_back({m, propagate(current(), history.back().imu, m), {}, {}});
@@ -68,15 +68,21 @@ bool Filter::predict(Imu m) {
     history.pop_front();
   return true;
 }
-std::optional<Pose> Filter::at(Time t) const {
+std::optional<State> Filter::stateAt(Time t) const {
   if (history.empty() || t < history.front().x.t || t > current().t)
     return {};
   auto i =
       std::lower_bound(history.begin(), history.end(), t, [](auto &a, Time b) { return a.x.t < b; });
   if (i->x.t == t)
-    return i->x.pose;
+    return i->x;
   const auto &prev = *(i - 1);
-  return propagate(prev.x, prev.imu, interpolate(prev.imu, i->imu, t)).pose;
+  return propagate(prev.x, prev.imu, interpolate(prev.imu, i->imu, t));
+}
+std::optional<Pose> Filter::at(Time t) const {
+  auto state = stateAt(t);
+  if (!state)
+    return {};
+  return state->pose;
 }
 bool Filter::wheel(const Wheel &w) {
   if (!(w.sigma > 0) || !std::isfinite(w.sigma) || !w.geometry.allFinite() ||
@@ -88,6 +94,17 @@ bool Filter::wheel(const Wheel &w) {
 bool Filter::correct(Time t, const Pose *pose, const Wheel *wheel) {
   if (history.empty() || t <= history.front().x.t || t > current().t)
     return false;
+  if (pose) {
+    const auto prior = stateAt(t);
+    if (!prior)
+      return false;
+    Eigen::AngleAxisd rotation(prior->pose.linear().transpose() * pose->linear());
+    const Vec dp = pose->translation() - prior->pose.translation();
+    const Vec dr = rotation.axis() * rotation.angle();
+    // FAST-LIO outliers must not be replayed through the full IMU history.
+    if (!dp.allFinite() || !dr.allFinite() || dp.norm() > 1.0 || dr.norm() > .44)
+      return false;
+  }
   auto it =
       std::lower_bound(history.begin(), history.end(), t, [](auto &a, Time b) { return a.x.t < b; });
   if (it->x.t != t) {
@@ -111,6 +128,11 @@ bool Filter::correct(Time t, const Pose *pose, const Wheel *wheel) {
       Eigen::AngleAxisd a(x.pose.linear().transpose() * it->lio->linear());
       Eigen::VectorXd d(6);
       d << it->lio->translation() - x.pose.translation(), a.axis() * a.angle();
+      const Eigen::VectorXd whitened =
+          noise.diagonal().cwiseSqrt().cwiseInverse().asDiagonal() * d;
+      const double normalizedError = whitened.squaredNorm();
+      if (normalizedError > 25)
+        noise.diagonal() *= normalizedError / 25;
       update(x, h, d, noise);
     }
     if (it->wheel) {

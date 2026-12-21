@@ -51,9 +51,13 @@ struct Match {
   Pose z;
   int inliers;
   double overlap, rms;
+  Mat6 covariance = Mat6::Zero();
 };
 std::optional<Match> verify(const Features &target, const Cloud &a, const Features &query,
                             const Cloud &b, const Config &, std::optional<Pose> initial = {});
+std::vector<Match> verifyCandidates(const Features &target, const Cloud &a,
+                                    const Features &query, const Cloud &b, const Config &,
+                                    std::optional<Pose> initial = {});
 using Vocabulary = std::vector<Bits>;
 Vocabulary train(const std::vector<Bits> &, size_t count);
 struct Node {
@@ -67,6 +71,9 @@ struct Edge {
   Pose z;
   double rotation, position;
   bool loop = false, active = true;
+  // Optional normalized covariance shape in GTSAM [rotation, translation]
+  // tangent order. Zero means use the legacy diagonal noise fields.
+  Mat6 covariance = Mat6::Zero();
   // Sequential odometry always joins adjacent nodes. Local ICP skips at least one.
   bool localRegistration() const { return !loop && i >= 0 && j > i + 1; }
 };

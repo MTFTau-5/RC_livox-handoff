@@ -1,6 +1,6 @@
 # RC_lixvo 工作交接
 
-更新于 2026-12-17。本文档对应 `main` 分支本次交接提交。项目的完整实现说明、数据接口、参数选择和上游来源见根目录 [README.md](../README.md)、[README (2).md](../README%20%282%29.md) 和 [THIRD_PARTY.md](../THIRD_PARTY.md)。
+更新于 2026-12-21。本文档对应当前 `main` 工作区。项目的完整实现说明、数据接口、参数选择和上游来源见根目录 [README.md](../README.md)、[README (2).md](../README%20%282%29.md) 和 [THIRD_PARTY.md](../THIRD_PARTY.md)。
 
 ## 当前可运行架构
 
@@ -12,15 +12,24 @@ MID-360 点云 + 雷达内置 IMU
 局部里程计和去畸变点云
              ↓
 可选 15 状态 ESKF（M-G365 IMU + FAST-LIO2 位姿观测）
-             ↓
-重叠滑窗、BTC + SC++ 检索和几何确认
-             ↓
-GTSAM iSAM2 Pose3 位姿图
-             ↓
-在线全局点云、全局位姿和 map → odom 修正
+             ├── /lixvo/odom ──→ 重叠滑窗与局部 ICP
+             │                         ↓
+             │                BTC + SC++ 回环验证
+             │                         ↓
+             │                 GTSAM iSAM2 全局图
+             │
+             └── M-G365 原始 IMU + FAST-LIO2 位姿
+                         ↓
+                  固定时滞预积分与边缘化
+                         ↓
+                  /lixvo/local_opt（并行比较）
 ```
 
-当前图优化使用 GTSAM iSAM2。图内是 Pose3 先验、相邻关键帧位姿约束和经过验证的回环约束。外层 ESKF 是可选的局部状态估计器，当前键盘测试使用模拟 M-G365 IMU、融合 FAST-LIO2 位姿，不使用码盘。FAST-LIO2 自己也使用 MID-360 内置 IMU。图优化暂时没有 IMU 预积分因子、速度变量或 IMU bias 变量。
+全局图优化使用 GTSAM iSAM2。图内是 Pose3 先验、相邻关键帧位姿约束和经过验证的回环约束，目前不含 IMU 预积分因子、速度变量或 IMU bias 变量。外层 ESKF 是可选的局部状态估计器，当前键盘测试使用模拟 M-G365 IMU、融合 FAST-LIO2 位姿，不使用码盘。FAST-LIO2 自己也使用 MID-360 内置 IMU。
+
+外置 IMU 启用时，`/lixvo/local_opt` 并行输出约 2 秒窗口的位姿、速度和零偏联合估计。相邻 FAST-LIO 时刻之间直接预积分外置 IMU 原始样本，FAST-LIO 位姿使用 Huber 鲁棒因子。固定时滞到期后，通过线性化因子图的 Schur 补消元旧状态，把保留位姿、速度和零偏的联合信息作为边缘先验继续优化。原 ESKF 轨迹仍发布在 `/lixvo/odom`。参数 `global_odom_source` 默认为 `eskf`，设为 `local_opt` 后局部 ICP 和 GTSAM 全局图都会使用 Local Opt 位姿。驾驶仿真可通过 `--global-odom local_opt` 切换，并保留 CSV 中的 ESKF、Local Opt 和全局轨迹用于对比。IMU 噪声参数目前沿用初始估值，需依据 M-G365 实测数据校准。
+
+回环配准会分别优化 BTC 对应和里程计初值，并双向配准。只有正反向结果在平移与旋转上闭合且候选解不冲突时才加入因子。
 
 本仓库采用混合许可证。原创 RC_lixvo 文件使用根目录的 BSD-3-Clause。FAST-LIO2、Livox 接口、BTC、Scan Context++ 和仿真资源分别遵守 `THIRD_PARTY.md` 中的上游许可证。默认构建编译 BTC 和 Scan Context++，与当前导航测试流程一致。分发或商业使用前需要确认 BTC 授权并接受 SC++ 的 CC BY-NC-SA 4.0 条款。只需 legacy 特征时，可使用 `-DWITH_RESTRICTED_DESCRIPTORS=OFF`。
 
@@ -61,6 +70,12 @@ source build/install/share/rc_lixvo/local_setup.zsh
 bash tools/drive.sh --root "$PWD/handoff/assets" --map online --fusion eskf
 ```
 
+用 Local Opt 作为局部 ICP 与全局图输入，并保留 ESKF 轨迹作为对照：
+
+```sh
+bash tools/drive.sh --root "$PWD/handoff/assets" --map online --fusion eskf --global-odom local_opt
+```
+
 这个命令从空图开始，启动 MuJoCo、FAST-LIO2、ESKF、在线 SLAM 和 RViz2。`--root` 指向本次交接包里的场地资源，不依赖原机器的 `~/lidar_and_robot`。如果另有自己的资源副本，可以省略 `--root`，程序默认读取 `~/lidar_and_robot`。
 
 点击 MuJoCo 窗口。初始 IMU 状态准备完成并显示 `READY` 后可以驾驶。方向键或 `W`、`A`、`S`、`D` 控制运动。按住 `Shift` 使用快速档，按住 `Ctrl` 使用慢速档，`Space` 刹车，`P` 暂停或继续。`1` 至 `4` 更换平地起点，`5` 和 `6` 选择红侧与蓝侧坡底，`R` 重置当前起点，`Esc` 退出。完整按键说明见主 README 的键盘仿真章节。
@@ -92,15 +107,11 @@ python3 -c "import csv, collections; p='build/drive/<时间戳>/run_01_east.csv'
 
 ## 最近一次空图 ESKF 驾驶
 
-本交接整理前保存的会话位于 `build/drive/20261217_204327_958201/`。该目录仍留在当前工作区，但属于本机运行产物，未放入交接 ZIP。
+最近会话为 `build/drive/20261221_215827_211606/`，模式为 `map=online`、`fusion=eskf`、`global_odom=local_opt`，未使用码盘。驾驶时长 267.495 s，记录里程 425.16 m。完整快照含 625 个节点、1,056 个因子和 51 条成功回环记录，同时保存了稳定地图快照。
 
-- 模式为 `map=online`、`fusion=eskf`、无码盘。
-- 最终完整快照有 578 个节点、1047 个因子和 55 条成功回环记录。
-- 全程局部里程计与全局结果对仿真真值的平面 RMSE 分别为 8.58 cm 和 8.22 cm。高度 RMSE 分别为 2.43 cm 和 1.42 cm，偏航 RMSE 分别为 1.023° 和 0.638°。全程统计中全局结果略优。
-- 上台后 `t=100–160 s` 区间内，局部与全局平面 RMSE 分别为 5.68 cm 和 7.32 cm，全局高出 1.64 cm。同一时段的高度 RMSE 是 2.21 cm 和 0.74 cm，偏航 RMSE 是 1.059° 和 0.513°。回程高台区也有局部平面误差较低的片段。
-- 对快照中的高度跨层因子抽查后，观测高度差与仿真真值相符。例如节点 1 到 213 的真实高度变化约 +0.600 m，因子测量 +0.593 m。当前数据没有显示高台回环错误地关联到了地面高度。
+按 CSV 全部有效样本计算相对 MuJoCo 真值的平面 RMSE，ESKF 为 5.96 cm，Local Opt 为 5.96 cm，全局图为 5.99 cm。最大平面误差依次为 14.61 cm、14.62 cm 和 15.79 cm。高度 RMSE 为 1.99 cm、1.99 cm 和 2.90 cm；偏航 RMSE 为 0.140°、0.139° 和 0.322°。后端记录 1 次 gap 事件，CSV 末尾输出间隔仍为 5 ms。
 
-因此这组数据支持“全局优化在部分高台区间让平面误差变大”，但不支持“跨层高度因子普遍匹配到地面”这个解释。图优化最小化图中相对约束的加权残差，并不直接最小化仿真真值误差。局部窗口误差变化、约束权重和回环对整条轨迹的影响仍需结合 CSV 与快照继续定位。可复核数据位于会话目录中的 `run_01_east.csv`、`run_01_east.map`、`run_01_east.stable.map` 和 `session.log`。
+原始 `run_01_east.csv`、`run_01_east.svg`、两份地图快照和 `session.log` 位于该会话目录。它们是本机运行数据，由 Git 忽略。这里的指标来自仿真，不构成实机精度结论。
 
 ## 实机接口提示
 

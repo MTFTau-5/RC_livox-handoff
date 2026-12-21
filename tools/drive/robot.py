@@ -1,7 +1,6 @@
 """Terrain-following RC chassis and raw, tilted MID-360 sweeps."""
 from math import atan2, cos, hypot, sin, pi, sqrt
 import numpy as np
-import mujoco as mj
 
 DT = .005
 GROUND = .025
@@ -68,6 +67,7 @@ class Robot:
         self.blocks = blocks
         self.blocked = False
         self.distance = 0.
+        self.reserve_turn = manual
         # Preserve the recorded survey and scripted localization test profiles.
         self.accel, self.braking, self.turn_accel = (3.5, 8., 6.) if manual else (1.5, 4.5, 3.5)
 
@@ -92,6 +92,27 @@ class Robot:
             return False
         return all(abs(x-bx) >= r+.1 or abs(y-by) >= r+.1 for bx, by in self.blocks)
 
+    @staticmethod
+    def advance(base, v0, w0, v, w):
+        x, y, yaw = base
+        ds, da = DT*(v0+v)/2, DT*(w0+w)/2
+        a = yaw+da/2
+        ds_xy = ds/hypot(1., terrain(x, y)[1]*sin(a))
+        return x+ds_xy*cos(a), y+ds_xy*sin(a), yaw+da
+
+    def can_stop(self, base, v, w):
+        # Test the whole braking arc, including rotation of the square footprint.
+        # The same discrete steps are available as a fallback at the next tick.
+        while self.free(*base):
+            if v == w == 0.:
+                # At the stop, allow a manual driver to turn either way in place.
+                return not self.reserve_turn or self.free(base[0], base[1], pi/4)
+            nv = approach(v, 0., DT*self.braking)
+            nw = approach(w, 0., DT*8.)
+            base = self.advance(base, v, w, nv, nw)
+            v, w = nv, nw
+        return False
+
     def step(self, command):
         forward, turn, brake = command
         x, y, yaw = self.base
@@ -102,32 +123,25 @@ class Robot:
                 forward = approach(0., forward, limit/abs(sin(yaw)))
         v = approach(self.v, 0. if brake else forward, DT*(self.braking if brake else self.accel))
         w = approach(self.w, 0. if brake else turn, DT*(8. if brake else self.turn_accel))
-        ds, da = DT*(self.v+v)/2, DT*(self.w+w)/2
-        a = yaw+da/2
-        ds_xy = ds/hypot(1., terrain(x, y)[1]*sin(a))
-        nx, ny = x+ds_xy*cos(a), y+ds_xy*sin(a)
+        stop_v = approach(self.v, 0., DT*self.braking)
+        stop_w = approach(self.w, 0., DT*8.)
         self.blocked = False
-        if self.free(nx, ny, yaw+da):
-            self.base = (nx, ny, yaw+da)
-            self.distance += abs(ds)
-        elif self.free(x, y, yaw+da):
-            self.base = (x, y, yaw+da)
+        for nv, nw in ((v, w), (stop_v, w), (v, stop_w), (stop_v, stop_w)):
+            base = self.advance(self.base, self.v, self.w, nv, nw)
+            if self.can_stop(base, nv, nw):
+                self.distance += abs(DT*(self.v+nv)/2)
+                self.base, self.v, self.w = base, nv, nw
+                break
             self.blocked = True
-            v = 0.
-        elif self.free(nx, ny, yaw):
-            self.base = (nx, ny, yaw)
-            self.distance += abs(ds)
-            self.blocked = True
-            w = 0.
         else:
-            self.blocked = True
-            v = w = 0.
-        self.v, self.w = v, w
+            # Only possible after an external reset to an unsafe pose or speed.
+            self.v = self.w = 0.
         return sensor(self.base)
 
 
 class Field:
     def __init__(self, root, start, manual=False, eskf=False):
+        import mujoco as mj
         self.model = mj.MjModel.from_xml_path(str(root/'rc2027_field/field_with_objects.xml'))
         self.data = mj.MjData(self.model)
         mj.mj_forward(self.model, self.data)
@@ -146,6 +160,7 @@ class Field:
         self.aux_rng = np.random.default_rng(365)
 
     def sweep(self, command):
+        import mujoco as mj
         samples, hits = [], []
         for k in range(20):
             prev, r0 = self.previous

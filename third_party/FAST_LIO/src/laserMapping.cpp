@@ -80,6 +80,7 @@ float res_last[100000] = {0.0};
 float DET_RANGE = 300.0f;
 const float MOV_THRESHOLD = 1.5f;
 double time_diff_lidar_to_imu = 0.0;
+double max_neighbor_dist_sq = 5.0;
 
 mutex mtx_buffer;
 condition_variable sig_buffer;
@@ -418,14 +419,36 @@ bool sync_packages(MeasureGroup &meas)
     }
 
     /*** push imu data, and pop from imu buffer ***/
-    double imu_time = get_time_sec(imu_buffer.front()->header.stamp);
     meas.imu.clear();
-    while ((!imu_buffer.empty()) && (imu_time < lidar_end_time))
+    while (!imu_buffer.empty() && get_time_sec(imu_buffer.front()->header.stamp) <= lidar_end_time)
     {
-        imu_time = get_time_sec(imu_buffer.front()->header.stamp);
-        if(imu_time > lidar_end_time) break;
         meas.imu.push_back(imu_buffer.front());
         imu_buffer.pop_front();
+    }
+
+    // Split the IMU interval that straddles the scan boundary. UndistortPcl
+    // retains this endpoint for the next scan. Leave the next real sample
+    // queued so a short acceleration pulse is integrated exactly once.
+    if (!meas.imu.empty() && !imu_buffer.empty())
+    {
+        const auto &left = *meas.imu.back();
+        const auto &right = *imu_buffer.front();
+        const double t0 = get_time_sec(left.header.stamp);
+        const double t1 = get_time_sec(right.header.stamp);
+        if (t0 < lidar_end_time && lidar_end_time < t1)
+        {
+            const double alpha = (lidar_end_time - t0) / (t1 - t0);
+            auto endpoint = std::make_shared<sensor_msgs::msg::Imu>(left);
+            endpoint->header.stamp = get_ros_time(lidar_end_time);
+            const auto interpolate = [alpha](auto &v, const auto &next) {
+                v.x += alpha * (next.x - v.x);
+                v.y += alpha * (next.y - v.y);
+                v.z += alpha * (next.z - v.z);
+            };
+            interpolate(endpoint->linear_acceleration, right.linear_acceleration);
+            interpolate(endpoint->angular_velocity, right.angular_velocity);
+            meas.imu.push_back(endpoint);
+        }
     }
 
     lidar_buffer.pop_front();
@@ -677,8 +700,8 @@ void publish_path(rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath)
 void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_data)
 {
     double match_start = omp_get_wtime();
-    laserCloudOri->clear(); 
-    corr_normvect->clear(); 
+    laserCloudOri->resize(feats_down_size);
+    corr_normvect->resize(feats_down_size);
     total_residual = 0.0; 
 
     /** closest surface search and residual computation **/
@@ -707,7 +730,8 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         {
             /** Find the closest surfaces in the map **/
             ikdtree.Nearest_Search(point_world, NUM_MATCH_POINTS, points_near, pointSearchSqDis);
-            point_selected_surf[i] = points_near.size() < NUM_MATCH_POINTS ? false : pointSearchSqDis[NUM_MATCH_POINTS - 1] > 5 ? false : true;
+            point_selected_surf[i] = points_near.size() >= NUM_MATCH_POINTS &&
+                                     pointSearchSqDis[NUM_MATCH_POINTS - 1] <= max_neighbor_dist_sq;
         }
 
         if (!point_selected_surf[i]) continue;
@@ -826,6 +850,9 @@ public:
         this->declare_parameter<int>("preprocess.timestamp_unit", US);
         this->declare_parameter<int>("preprocess.scan_rate", 10);
         this->declare_parameter<int>("point_filter_num", 2);
+        min_recovery_points_ = this->declare_parameter<int>("mapping.min_recovery_points", 5);
+        const double radius = this->declare_parameter<double>("mapping.max_neighbor_distance", std::sqrt(5.0));
+        max_neighbor_dist_sq = radius * radius;
         this->declare_parameter<bool>("feature_extract_enable", false);
         this->declare_parameter<bool>("runtime_pos_log_enable", false);
         this->declare_parameter<bool>("mapping.extrinsic_est_en", true);
@@ -926,7 +953,9 @@ public:
         {
             sub_pcl_pc_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(lid_topic, rclcpp::SensorDataQoS(), standard_pcl_cbk);
         }
-        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 10, imu_cbk);
+        // The simulator sends timestamped IMU samples in bursts. Keep enough
+        // history in DDS so executor load cannot silently drop half a burst.
+        sub_imu_ = this->create_subscription<sensor_msgs::msg::Imu>(imu_topic, 500, imu_cbk);
         pubLaserCloudFull_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered", 20);
         pubLaserCloudFull_body_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_registered_body", 20);
         pubLaserCloudEffect_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/cloud_effected", 20);
@@ -955,6 +984,9 @@ public:
     }
 
 private:
+    int min_recovery_points_ = 5;
+    bool recovering_ = false;
+
     void timer_callback()
     {
         if(sync_packages(Measures))
@@ -976,12 +1008,20 @@ private:
             svd_time   = 0;
             t0 = omp_get_wtime();
 
+            if (Measures.imu.empty())
+            {
+                // Process would leave the previous undistorted cloud intact.
+                recovering_ = ikdtree.Root_Node != nullptr;
+                RCLCPP_WARN(this->get_logger(), "No IMU samples, skipping scan");
+                return;
+            }
             p_imu->Process(Measures, kf, feats_undistort);
             state_point = kf.get_x();
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
 
-            if (feats_undistort->empty() || (feats_undistort == NULL))
+            if (!feats_undistort || feats_undistort->empty())
             {
+                recovering_ = ikdtree.Root_Node != nullptr;
                 RCLCPP_WARN(this->get_logger(), "No point, skip this scan!\n");
                 return;
             }
@@ -1018,11 +1058,15 @@ private:
             // cout<<"[ mapping ]: In num: "<<feats_undistort->points.size()<<" downsamp "<<feats_down_size<<" Map num: "<<featsFromMapNum<<"effect num:"<<effct_feat_num<<endl;
 
             /*** ICP and iterated Kalman filter update ***/
-            if (feats_down_size < 5)
+            // After a dropout the first few returns may cover just one edge.
+            // Keep propagating IMU, but don't use that scan to update the map.
+            if (feats_down_size < 5 || (recovering_ && feats_down_size < min_recovery_points_))
             {
-                RCLCPP_WARN(this->get_logger(), "No point, skip this scan!\n");
+                recovering_ = true;
+                RCLCPP_WARN(this->get_logger(), "Sparse scan (%d points), continuing IMU propagation", feats_down_size);
                 return;
             }
+            recovering_ = false;
             
             normvec->resize(feats_down_size);
             feats_down_world->resize(feats_down_size);

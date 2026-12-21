@@ -9,6 +9,7 @@
 #include <boost/serialization/version.hpp>
 BOOST_CLASS_VERSION(lixvo::Config, 1)
 BOOST_CLASS_VERSION(lixvo::Features, 1)
+BOOST_CLASS_VERSION(lixvo::Edge, 1)
 namespace boost::serialization {
 template <class A> void serialize(A &a, lixvo::Vec &v, unsigned) {
   a &make_array(v.data(), 3);
@@ -40,8 +41,12 @@ template <class A> void serialize(A &a, Features &f, unsigned version) {
 template <class A> void serialize(A &a, Node &n, unsigned) {
   a & n.session & n.map & n.features & n.global;
 }
-template <class A> void serialize(A &a, Edge &e, unsigned) {
+template <class A> void serialize(A &a, Edge &e, unsigned version) {
   a & e.i & e.j & e.z & e.rotation & e.position & e.loop & e.active;
+  if (version)
+    a & boost::serialization::make_array(e.covariance.data(), 36);
+  else if constexpr (A::is_loading::value)
+    e.covariance.setZero();
 }
 template <class A> void serialize(A &a, Observation &o, unsigned) {
   a & o.owner & o.t & o.relative & o.points;

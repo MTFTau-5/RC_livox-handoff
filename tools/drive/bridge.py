@@ -23,7 +23,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 # Field pose of the first sensor in the bidirectional survey, only used for display and scoring.
 ORIGIN = np.array([.15, -5.10, 1.025])
-COLORS = ((.10, .94, .72), (.29, .64, 1.), (1., .52, .14))
+COLORS = ((.10, .94, .72), (.29, .64, 1.), (1., .52, .14), (.92, .25, .95))
 
 
 def read_exact(size):
@@ -51,7 +51,7 @@ def publish_paths(pub, paths, now):
         for typ in (Marker.LINE_STRIP, Marker.ARROW):
             m = Marker()
             m.header = Header(frame_id='field', stamp=stamp(now))
-            m.ns = ['truth', 'odometry', 'global'][i]
+            m.ns = ['truth', 'odometry', 'global', 'local_optimization'][i]
             m.id, m.type = typ, typ
             m.color.r, m.color.g, m.color.b = COLORS[i]
             m.color.a = 1.
@@ -59,7 +59,7 @@ def publish_paths(pub, paths, now):
             if not path:
                 m.action = Marker.DELETE
             elif typ == Marker.LINE_STRIP:
-                m.scale.x = [.085, .036, .052][i]
+                m.scale.x = [.085, .036, .052, .044][i]
                 m.points = [Point(x=float(x), y=float(y), z=float(z)) for x, y, z, *_ in path]
                 if len(m.points) < 2:
                     m.action = Marker.DELETE
@@ -69,7 +69,9 @@ def publish_paths(pub, paths, now):
                 q = m.pose.orientation
                 q.x, q.y = sin(a/2)*sin(nose/2), -cos(a/2)*sin(nose/2)
                 q.z, q.w = sin(a/2)*cos(nose/2), cos(a/2)*cos(nose/2)
-                m.scale.x, m.scale.y, m.scale.z = [( .85, .19, .30), (.59, .075, .15), (.74, .12, .22)][i]
+                m.scale.x, m.scale.y, m.scale.z = [
+                    (.85, .19, .30), (.59, .075, .15), (.74, .12, .22), (.68, .11, .20)
+                ][i]
             markers.append(m)
     pub.publish(MarkerArray(markers=markers))
 
@@ -87,7 +89,7 @@ def main():
     cloud = node.create_publisher(PointCloud2, '/drive/hits', retained)
     traces = node.create_publisher(MarkerArray, '/drive/traces', retained)
     online = sys.argv[1] == '--online'
-    paths = [deque(maxlen=1800) for _ in range(3)]
+    paths = [deque(maxlen=1800) for _ in range(4)]
     truth = deque(maxlen=2000)
     first = None
 
@@ -113,7 +115,7 @@ def main():
     out.writerow(['t_s','source','field_x','field_y','yaw_rad','truth_x','truth_y','truth_yaw_rad','xy_m','yaw_deg',
                   'field_z','truth_z','z_error_m','nose_deg','truth_nose_deg','roll_deg','truth_roll_deg',
                   'vx_m_s','vy_m_s','vz_m_s','wz_rad_s'])
-    last_display = [-1., -1., -1.]
+    last_display = [-1., -1., -1., -1.]
 
     def on_pose(m, idx):
         if first is None:
@@ -142,7 +144,8 @@ def main():
         dyaw = degrees(atan2(sin(yaw-gt[3]), cos(yaw-gt[3])))
         v = m.twist.twist.linear
         motion = [v.x, v.y, v.z, m.twist.twist.angular.z] if external else ['']*4
-        out.writerow([t, 'local' if idx == 1 else 'global', x, y, yaw, gt[0], gt[1], gt[3], error, dyaw,
+        source = {1: 'local', 2: 'global', 3: 'local_opt'}[idx]
+        out.writerow([t, source, x, y, yaw, gt[0], gt[1], gt[3], error, dyaw,
                       z, gt[2], z-gt[2], degrees(nose), degrees(gt[4]), degrees(roll), degrees(gt[5]), *motion])
         # Keep full-rate telemetry but avoid feeding 400 display updates per second to the GUI.
         if external and t-last_display[idx] < .049:
@@ -153,6 +156,7 @@ def main():
 
     node.create_subscription(Odometry, '/lixvo/odom', lambda m: on_pose(m, 1), 200)
     node.create_subscription(Odometry, '/lixvo/global', lambda m: on_pose(m, 2), 200)
+    node.create_subscription(Odometry, '/lixvo/local_opt', lambda m: on_pose(m, 3), 200)
     deadline = time.monotonic()+15
     while not (lidar.get_subscription_count() and imu.get_subscription_count()
                and (external is None or external.get_subscription_count())

@@ -146,6 +146,11 @@ void registration() {
     CHECK(seeded && seeded->inliers >= 4 &&
           (seeded->z.translation() - z.translation()).norm() < .04 &&
           angle(z.inverse() * seeded->z) < .02);
+    auto forward = verifyCandidates(f, s.cloud, extract(q, c), q.cloud, c, prior);
+    auto reverse = verifyCandidates(extract(q, c), q.cloud, f, s.cloud, c, prior.inverse());
+    CHECK(!forward.empty() && !reverse.empty());
+    const Pose cycle = reverse.front().z * forward.front().z;
+    CHECK(cycle.translation().norm() < .08 && angle(cycle) < .75 * M_PI / 180.);
   }
   // Repeatable partial scans, with independent point dropout and 1 cm range noise.
   std::mt19937 rng(17);

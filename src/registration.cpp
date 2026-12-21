@@ -213,7 +213,39 @@ std::optional<Match> refine(Pose z, int count, const Grid &grid, const Cloud &sa
       Pose delta = initial.inverse() * z;
       if (rms > .045 || angle(delta) > .18 || delta.translation().norm() > .35)
         return {};
-      return Match{z, count, double(n) / sample.size(), rms};
+      // Estimate translation and rotation observability independently. The
+      // rotational block is normalized to a 3 m lever arm before conditioning.
+      Eigen::Matrix<double, 6, 6> scaled = h;
+      scaled.topRows(3) /= 3;
+      scaled.leftCols(3) /= 3;
+      Eigen::LDLT<Mat6> decomposition(h);
+      if (decomposition.info() != Eigen::Success)
+        return {};
+      Mat6 covariance = decomposition.solve(Mat6::Identity());
+      if (!covariance.allFinite())
+        return {};
+      auto normalizeBlock = [&](int offset) {
+        const double trace = covariance.block<3, 3>(offset, offset).trace();
+        if (!(trace > 1e-12) || !std::isfinite(trace))
+          return false;
+        const double scale = std::sqrt(3. / trace);
+        covariance.middleRows<3>(offset) *= scale;
+        covariance.middleCols<3>(offset) *= scale;
+        return true;
+      };
+      // Preserve weak directions and translation/rotation coupling while
+      // setting the nominal block scales in the factor noise model.
+      if (!normalizeBlock(0) || !normalizeBlock(3))
+        return {};
+      Pose inverse = z.inverse();
+      Mat6 adjoint = Mat6::Zero();
+      adjoint.topLeftCorner<3, 3>() = inverse.linear();
+      adjoint.bottomRightCorner<3, 3>() = inverse.linear();
+      adjoint.bottomLeftCorner<3, 3>() = skew(inverse.translation()) * inverse.linear();
+      covariance = adjoint * covariance * adjoint.transpose();
+      if (!normalizeBlock(0) || !normalizeBlock(3))
+        return {};
+      return Match{z, count, double(n) / sample.size(), rms, covariance};
     }
     Eigen::Matrix<double, 6, 1> d = -h.ldlt().solve(g);
     if (!d.allFinite() || d.norm() > .5)
@@ -226,8 +258,9 @@ std::optional<Match> refine(Pose z, int count, const Grid &grid, const Cloud &sa
   return {};
 }
 } // namespace
-std::optional<Match> verify(const Features &a, const Cloud &target, const Features &b,
-                            const Cloud &source, const Config &cfg, std::optional<Pose> initial) {
+std::vector<Match> verifyCandidates(const Features &a, const Cloud &target, const Features &b,
+                                    const Cloud &source, const Config &cfg,
+                                    std::optional<Pose> initial) {
   auto all = hypotheses(a, b, cfg.minDice);
   struct Consensus {
     Pose z;
@@ -328,12 +361,11 @@ std::optional<Match> verify(const Features &a, const Cloud &target, const Featur
   }
   std::sort(solutions.begin(), solutions.end(),
             [](auto &l, auto &r) { return l.count != r.count ? l.count > r.count : l.error < r.error; });
-  // Odometry gives another starting point for ICP, never a measured match.
-  // A zero count records that no BTC correspondences supported this seed.
+  // Keep distinct BTC, odometry-guided BTC-corner, and raw odometry starts.
+  // Their ICP results compete independently even when their seed poses are
+  // close enough to look like the same basin before refinement.
   if (initial)
     solutions.push_back({*initial, 0, 0});
-  // Repeated walls can give a second pose with a small plane residual. Compare
-  // distinct basins using the fraction of all sampled points explained by each.
   if (solutions.empty())
     return {};
   auto grid = planes(target);
@@ -341,31 +373,46 @@ std::optional<Match> verify(const Features &a, const Cloud &target, const Featur
   std::optional<sc::Image> heights;
   if (!cfg.legacy)
     heights = sc::cartesianView(target, cfg.context);
-  std::optional<Match> best;
-  double top = 0, secondBest = 0;
+  std::vector<Match> results;
   std::vector<Pose> tried;
+  size_t descriptorStarts = 0;
   for (auto &solution : solutions) {
-    if (tried.size() >= 3 && solution.count)
+    if (solution.count && descriptorStarts >= 4)
       continue;
     if (std::any_of(tried.begin(), tried.end(), [&](const Pose &other) {
           Pose d = other.inverse() * solution.z;
-          return d.translation().norm() < .3 && angle(d) < .12;
+          return d.translation().norm() < .015 && angle(d) < .004;
         }))
       continue;
     tried.push_back(solution.z);
+    descriptorStarts += solution.count != 0;
     auto result = refine(solution.z, solution.count, grid, sample, cfg.minOverlap);
     if (!result || (heights && contradicts(*heights, source, result->z, cfg.context)))
       continue;
-    double score = result->overlap / (1 + result->rms * 3);
-    if (score > top) {
-      secondBest = top;
-      top = score;
-      best = result;
-    } else
-      secondBest = std::max(secondBest, score);
+    const auto sameBasin = std::find_if(results.begin(), results.end(), [&](const Match &other) {
+      Pose d = other.z.inverse() * result->z;
+      return d.translation().norm() < .03 && angle(d) < .008;
+    });
+    if (sameBasin == results.end())
+      results.push_back(*result);
+    else if (result->overlap / (1 + result->rms * 3) >
+             sameBasin->overlap / (1 + sameBasin->rms * 3))
+      *sameBasin = *result;
   }
-  if (secondBest > .96 * top)
+  std::sort(results.begin(), results.end(), [](const Match &l, const Match &r) {
+    return l.overlap / (1 + l.rms * 3) > r.overlap / (1 + r.rms * 3);
+  });
+  return results;
+}
+
+std::optional<Match> verify(const Features &a, const Cloud &target, const Features &b,
+                            const Cloud &source, const Config &cfg, std::optional<Pose> initial) {
+  auto results = verifyCandidates(a, target, b, source, cfg, initial);
+  if (results.empty())
     return {};
-  return best;
+  auto score = [](const Match &m) { return m.overlap / (1 + m.rms * 3); };
+  if (results.size() > 1 && score(results[1]) > .96 * score(results[0]))
+    return {};
+  return results.front();
 }
 } // namespace lixvo

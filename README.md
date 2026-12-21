@@ -4,7 +4,7 @@
 
 [中文 README / Chinese documentation](README.zh-CN.md)
 
-RC_lixvo is a ROS 2 Jazzy project for Livox MID-360 online mapping and map-based relocalization. It combines the official FAST-LIO2 frontend, an optional 15-state ESKF, BTC + Scan Context++ place recognition, geometric verification, and a GTSAM iSAM2 Pose3 backend. The repository also includes a keyboard-driven MuJoCo + RViz2 simulator and the RC 2027 field assets needed to reproduce the demo.
+RC_lixvo is a ROS 2 Jazzy project for Livox MID-360 online mapping and map-based relocalization. It combines the official FAST-LIO2 frontend, an optional 15-state ESKF with a parallel fixed-lag GTSAM IMU preintegration smoother, BTC + Scan Context++ place recognition, geometric verification, and a GTSAM iSAM2 Pose3 backend. The repository also includes a keyboard-driven MuJoCo + RViz2 simulator and the RC 2027 field assets needed to reproduce the demo.
 
 - **Default input:** MID-360 point cloud and built-in IMU. The backend can run directly from existing FAST-LIO2 output.
 - **Optional fusion:** External M-G365 IMU and three-wheel odometry, both disabled by default.
@@ -46,20 +46,21 @@ The original RC_lixvo code, configuration, tests and documentation use the BSD-3
 
 The navigation default builds BTC and Scan Context++ so it matches the current tested pipeline. BTC has no identified upstream license in the pinned tree, and the Scan Context++ adaptation is CC BY-NC-SA 4.0. Preserve the notices and obtain the required permissions before redistributing or commercializing a build that includes them. A legacy-only build is available with `-DWITH_RESTRICTED_DESCRIPTORS=OFF`.
 
-## Simulation result
+## Latest simulation result
 
-**2026-12-19 — Online mapping from an empty map with ESKF, without wheel odometry**
+**2026-12-21 — Empty-map online mapping with ESKF and Local Opt, without wheel odometry**
 
-Selected run: `build/drive/20261219_181437_658425/run_07_east`. The trajectory covers 234.495 s, with 196.47 m reported by the backend at the end of the run. The final full snapshot contains **450 nodes, 825 factors and 49 accepted loop closures**. A validated `run_07_east.stable.map` was also generated.
+Run `build/drive/20261221_215827_211606/run_01_east`. The simulated drive lasted **267.495 s** and covered **425.16 m** according to the mapping log. The saved full graph has **625 nodes, 1,056 factors and 51 accepted loop closures**. Full and stable map snapshots were saved.
 
-The following metrics compare all valid output samples with simulation ground truth, grouped by the `source` column in `run_07_east.csv`.
+The table reports every valid telemetry sample against MuJoCo ground truth. `run_01_east.csv`, the SVG plot, maps and ROS log are kept in the local run directory, which Git ignores.
 
 | Output | Samples | Planar RMSE | Maximum planar error | Height RMSE | Yaw RMSE |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Local ESKF | 46,820 | 4.29 cm | 16.47 cm | 2.28 cm | 0.251° |
-| Global iSAM2 | 46,620 | 6.63 cm | 20.70 cm | 1.67 cm | 0.515° |
+| Local ESKF | 53,420 | **5.96 cm** | **14.61 cm** | **1.99 cm** | **0.140°** |
+| Local Opt | 53,380 | **5.96 cm** | **14.62 cm** | **1.99 cm** | **0.139°** |
+| Global iSAM2 | 53,220 | **5.99 cm** | **15.79 cm** | **2.90 cm** | **0.322°** |
 
-This is a simulation result. Raw CSV files, maps and logs remain in the local run directory and are not included in the source commit. The current test suite passes **4/4 tests** with `ctest --test-dir build --output-on-failure`.
+The backend log records one gap event during the run. Telemetry remained at 5 ms intervals through the final sample. Results are from simulation and do not establish hardware accuracy. Run `ctest --test-dir build --output-on-failure` to check the code and drive model.
 
 ## Quick start
 
@@ -86,6 +87,12 @@ Start keyboard simulation from an empty map:
 bash tools/drive.sh --root "$PWD/handoff/assets" --map online --fusion eskf
 ```
 
+Run `bash tools/drive.sh --root "$PWD/handoff/assets" --check-contact` for a headless braking and turning test near the fence. It starts with an empty map, uses the simulated G365 without wheel encoders, and feeds Local Opt poses to the global graph. All three outputs must stay within 0.30 m of the simulated XY position. The CSV, SVG and graph snapshot are saved under `build/drive/`.
+
+After changing the vendored FAST-LIO2 sources, rebuild with `bash tools/build_frontend.sh`. The indoor profile limits the fifth plane neighbour to 0.30 m for a 0.15 m map voxel. After a scan dropout, IMU propagation continues until a scan has at least 50 downsampled points. Check these settings on recorded sensor data before switching environments.
+
+When a run ends or you press `R` to start another run, the driver writes an SVG beside that run's CSV. It overlays ground truth, local odometry, global optimization and `local_opt` when available, with XY, yaw and height error plots. To compare the global graph driven by the fixed-lag smoother, use `--fusion eskf --global-odom local_opt`. ESKF remains available in `/lixvo/odom`, while the global graph consumes Local Opt poses.
+
 Start with a configured Livox ROS 2 driver:
 
 ```sh
@@ -100,14 +107,18 @@ MID-360 point cloud + built-in IMU
           Official FAST-LIO2 frontend
                     ↓
      Deskewed cloud + local odometry
-                    ↓
- Optional ESKF for external IMU and wheel data
-                    ↓
- Sliding windows + BTC + SC++ + geometric checks
-                    ↓
-          GTSAM iSAM2 Pose3 graph
-                    ↓
- Global pose + map cloud + map → odom correction
+            ├── FAST-LIO2 pose + optional M-G365 IMU
+            │                  ↓
+            │         15-state ESKF → /lixvo/odom
+            │                  ├── Local ICP and BTC + SC++ loop verification
+            │                  │                  ↓
+            │                  │           GTSAM iSAM2 global graph
+            │                  └── 2 s IMU preintegration + Schur marginalization
+            │                                     ↓
+            │                             /lixvo/local_opt
+            └─────────────────────────────────────┘
+                                  ↓
+                       Global pose + map cloud
 ```
 
 ## Documentation and validation scope
@@ -118,3 +129,5 @@ MID-360 point cloud + built-in IMU
 - [Original design notes](README%20%282%29.md) and [third-party notices](THIRD_PARTY.md).
 
 Current results cover synthetic replay, local ROS 2 message tests and simulation. Robot rosbags, sensor extrinsic calibration, chassis geometry, hardware ground truth and latency on the target 7840HS platform still require on-robot validation.
+
+With external IMU fusion enabled, `/lixvo/local_opt` is a parallel fixed-lag smoother. It estimates Pose3, velocity and IMU bias using raw external IMU preintegration and robust FAST-LIO pose factors. It marginalizes expired states with a linearized Schur complement that retains the joint pose, velocity and bias covariance. `/lixvo/odom` remains the ESKF output. Set `global_odom_source` to `local_opt` to feed smoother poses into local ICP and the global graph. The default is `eskf`.

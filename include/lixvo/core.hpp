@@ -11,6 +11,7 @@ using Time = int64_t; // sensor nanoseconds
 constexpr Time second = 1000000000;
 using Vec = Eigen::Vector3d;
 using Mat = Eigen::Matrix3d;
+using Mat6 = Eigen::Matrix<double, 6, 6>;
 using Pose = Eigen::Isometry3d;
 using Cloud = std::vector<Vec>;
 inline Mat skew(Vec v) {
@@ -90,6 +91,7 @@ public:
   bool wheel(const Wheel &w);
   const State &current() const { return history.back().x; }
   Vec angularVelocity() const { return history.back().imu.gyro - current().bg; }
+  std::optional<State> stateAt(Time t) const;
   std::optional<Pose> at(Time t) const;
 };
 } // namespace lixvo

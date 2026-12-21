@@ -347,16 +347,55 @@ bool Slam::process(Submap s) {
         std::optional<Pose> initial;
         if (prediction && (old.session != session || progress))
           initial = old.global.inverse() * *prediction;
-        auto m = verify(old.features, old.map.cloud, f, s.cloud, cfg, initial);
-        if (!m)
+        std::vector<Match> matches;
+        auto forward = verifyCandidates(old.features, old.map.cloud, f, s.cloud, cfg, initial);
+        auto reverse = verifyCandidates(f, s.cloud, old.features, old.map.cloud, cfg,
+                                        initial ? std::optional<Pose>(initial->inverse())
+                                                : std::optional<Pose>{});
+        struct ReciprocalMatch {
+          Match match;
+          double score;
+        };
+        std::vector<ReciprocalMatch> reciprocal;
+        for (const auto &candidate : forward)
+          for (const auto &backward : reverse) {
+            const Pose cycle = backward.z * candidate.z;
+            const double cyclePosition = cycle.translation().norm();
+            const double cycleRotation = angle(cycle);
+            // A reciprocal pair should return to the starting frame. Reject
+            // one-way ICP minima that only agree with the odometry seed.
+            if (cyclePosition > .08 || cycleRotation > .75 * M_PI / 180.)
+              continue;
+            const double forwardScore = candidate.overlap / (1 + candidate.rms * 3);
+            const double reverseScore = backward.overlap / (1 + backward.rms * 3);
+            const double consistency =
+                1. / (1 + cyclePosition / .04 + cycleRotation / (.5 * M_PI / 180.));
+            reciprocal.push_back(
+                {candidate, std::sqrt(forwardScore * reverseScore) * consistency});
+          }
+        std::sort(reciprocal.begin(), reciprocal.end(),
+                  [](const auto &l, const auto &r) { return l.score > r.score; });
+        if (!reciprocal.empty()) {
+          const auto &best = reciprocal.front();
+          const auto ambiguous =
+              std::find_if(reciprocal.begin() + 1, reciprocal.end(), [&](const auto &other) {
+                Pose delta = best.match.z.inverse() * other.match.z;
+                return other.score > .97 * best.score &&
+                       (delta.translation().norm() > .10 || angle(delta) > .03);
+              });
+          if (ambiguous == reciprocal.end())
+            matches.push_back(best.match);
+        }
+        if (matches.empty())
           continue;
-        Pose estimate = old.global * m->z;
+        const auto m = matches.front();
+        Pose estimate = old.global * m.z;
         const bool crossHeight = std::abs(estimate.translation().z() -
                                           old.global.translation().z()) > .25;
         // Point-to-plane ICP may complete a loop after BTC triangle matching
         // fails. Keep that fallback only when its support is strong enough.
-        if (m->inliers == 0 &&
-            (m->overlap < (crossHeight ? .60 : .68) || m->rms > .025))
+        if (m.inliers == 0 &&
+            (m.overlap < (crossHeight ? .60 : .68) || m.rms > .025))
           continue;
         // Repeated structures can agree in two windows yet require an impossible
         // jump in the current trajectory. Allow more drift for longer revisits.
@@ -377,7 +416,7 @@ bool Slam::process(Submap s) {
               std::abs(std::remainder(yaw(estimate) - yaw(*prediction), 2 * M_PI)) > relocation.yawTolerance)
             continue;
         }
-        double strength = std::max(1, m->inliers) * m->overlap / (.03 + m->rms);
+        double strength = std::max(1, m.inliers) * m.overlap / (.03 + m.rms);
         if (accepted) {
           Pose diff = proposal.inverse() * estimate;
           if (strength > 1.4 * quality)
@@ -388,7 +427,7 @@ bool Slam::process(Submap s) {
         if (strength > quality) {
           quality = strength;
           proposal = estimate;
-          accepted = Edge{i, j, m->z, .035, .08, true};
+          accepted = Edge{i, j, m.z, .035, .08, true, true, m.covariance};
         }
       }
     if (accepted && !ambiguous) {
@@ -433,7 +472,7 @@ bool Slam::process(Submap s) {
         // local ICP only inside a tight innovation gate and give it less graph
         // weight so it cannot pull the trajectory away from that prior.
         if (change.translation().norm() < .07 && angle(change) < .04)
-          edges.push_back({i, j, m->z, .10, .10});
+          edges.push_back({i, j, m->z, .10, .10, false, true, m->covariance});
       }
       break;
     }
