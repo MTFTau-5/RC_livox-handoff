@@ -159,7 +159,7 @@ class Field:
         self.eskf = eskf
         self.aux_rng = np.random.default_rng(365)
 
-    def sweep(self, command):
+    def sweep(self, command, pose_callback=None):
         import mujoco as mj
         samples, hits = [], []
         for k in range(20):
@@ -168,6 +168,8 @@ class Field:
             base = self.robot.base
             speed = self.robot.v
             nxt, r2 = self.robot.step(command)
+            if pose_callback is not None:
+                pose_callback(self.robot.base)
             # Specific force at the offset sensor includes both pitch and yaw lever arms.
             acc = rot.T @ ((nxt+prev-2*p)/DT**2 + [0., 0., 9.81])
             skew = rot.T @ (r2-r0)/(2*DT)

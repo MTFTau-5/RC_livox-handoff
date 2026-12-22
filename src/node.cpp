@@ -61,7 +61,7 @@ class Adapter : public rclcpp::Node {
   std::optional<Pose> correction;
   std::mutex mutex;
   std::condition_variable ready;
-  bool stop = false, save = false;
+  bool stop = false, save = false, awaitingRelocalization = false;
   std::thread backend;
 
   void pair() {
@@ -160,6 +160,17 @@ class Adapter : public rclcpp::Node {
           const size_t edgesBefore = slam->snapshot().edges.size();
           bool key = slam->process(std::move(s));
           auto &state = slam->snapshot();
+          const auto aligned = slam->correction();
+          if (awaitingRelocalization && aligned) {
+            awaitingRelocalization = false;
+            const auto &edge = state.edges.back();
+            RCLCPP_INFO(get_logger(),
+                        "RELOCALIZATION_SUCCESS map_node=%d live_node=%d map_from_odom_xyz="
+                        "%.3f,%.3f,%.3f yaw=%.2fdeg",
+                        edge.i, edge.j, aligned->translation().x(), aligned->translation().y(),
+                        aligned->translation().z(),
+                        std::atan2((*aligned)(1, 0), (*aligned)(0, 0)) * 180. / M_PI);
+          }
           for (size_t k = edgesBefore; k < state.edges.size(); ++k) {
             const auto &edge = state.edges[k];
             if (!edge.loop || !edge.active)
@@ -178,7 +189,7 @@ class Adapter : public rclcpp::Node {
                       state.edges.size(), windows->gaps, dt.count());
           {
             std::lock_guard<std::mutex> lock(mutex);
-            correction = slam->correction();
+            correction = aligned;
           }
           if (key && slam->mappingProgress() && rclcpp::ok())
             mappingUpdate(state);
@@ -245,8 +256,10 @@ class Adapter : public rclcpp::Node {
       send(mapFromEskf, "map", "odom");
       output(mapFromEskf * p, global);
     }
-    if (localOptCorrection)
+    if (localOptCorrection) {
+      msg.header.frame_id = "odom";
       output(*localOptCorrection * p, localOptimized);
+    }
   }
   void fuse() {
     if (!started && !future.empty() && !startup.empty()) {
@@ -461,6 +474,10 @@ public:
                     seed[0], seed[1], seed[2]);
       }
       slam = std::make_unique<Slam>(std::move(old), options);
+      awaitingRelocalization = true;
+      RCLCPP_INFO(get_logger(), "RELOCALIZATION_SEARCH map=%s nodes=%zu factors=%zu mode=%s",
+                  path.c_str(), slam->snapshot().nodes.size(), slam->snapshot().edges.size(),
+                  options.mapFromOdom ? "odom_aided" : "blind");
     } else {
       Vocabulary words;
       if (!vocab.empty()) {
@@ -588,7 +605,7 @@ public:
       ready.notify_one();
     }
     backend.join();
-    if (saveOnExit && slam->mappingProgress() && slam->correction()) {
+    if (saveOnExit && slam->correction()) {
       try {
         slam->snapshot().save(savePath);
         RCLCPP_INFO(get_logger(), "saved full online graph snapshot %s (%zu nodes, %zu factors)",

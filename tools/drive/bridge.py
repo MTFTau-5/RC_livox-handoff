@@ -21,8 +21,6 @@ from sensor_msgs_py.point_cloud2 import create_cloud_xyz32, read_points_numpy
 from std_msgs.msg import Header
 from visualization_msgs.msg import Marker, MarkerArray
 
-# Field pose of the first sensor in the bidirectional survey, only used for display and scoring.
-ORIGIN = np.array([.15, -5.10, 1.025])
 COLORS = ((.10, .94, .72), (.29, .64, 1.), (1., .52, .14), (.92, .25, .95))
 
 
@@ -89,6 +87,7 @@ def main():
     cloud = node.create_publisher(PointCloud2, '/drive/hits', retained)
     traces = node.create_publisher(MarkerArray, '/drive/traces', retained)
     online = sys.argv[1] == '--online'
+    map_origin = np.asarray(sys.argv[4:8], dtype=float)
     paths = [deque(maxlen=1800) for _ in range(4)]
     truth = deque(maxlen=2000)
     first = None
@@ -107,7 +106,9 @@ def main():
     if online:
         node.create_subscription(PointCloud2, '/lixvo/map_cloud', display_map, retained)
     else:
-        points = np.loadtxt(sys.argv[1], skiprows=7)+ORIGIN
+        a = map_origin[3]
+        rot = np.array([[cos(a), -sin(a), 0], [sin(a), cos(a), 0], [0, 0, 1]])
+        points = np.loadtxt(sys.argv[1], skiprows=7, ndmin=2) @ rot.T + map_origin[:3]
         reference.publish(create_cloud_xyz32(Header(frame_id='field'), points.astype('f4')))
     start = time.time_ns()
     csv_file = Path(sys.argv[2]).open('w', newline='', buffering=1)
@@ -128,15 +129,12 @@ def main():
         yaw = atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
         nose = asin(max(-1., min(1., 2*(q.x*q.z-q.w*q.y))))
         roll = atan2(2*(q.w*q.x+q.y*q.z), 1-2*(q.x*q.x+q.y*q.y))
-        if idx == 1 or online:
-            # Display only. Align local axes by known spawn pose, never feed this to FAST-LIO.
-            x0, y0, z0, a = first[:4]
-            x, y = x0+cos(a)*p.x-sin(a)*p.y, y0+sin(a)*p.x+cos(a)*p.y
-            z = z0+p.z
-            yaw += a
-        else:
-            x, y = p.x+ORIGIN[0], p.y+ORIGIN[1]
-            z = p.z+ORIGIN[2]
+        # Only the global pose uses the recording frame. Both local streams
+        # remain relative to this drive's start, even after localization.
+        x0, y0, z0, a = map_origin if idx == 2 and not online else first[:4]
+        x, y = x0+cos(a)*p.x-sin(a)*p.y, y0+sin(a)*p.x+cos(a)*p.y
+        z = z0+p.z
+        yaw += a
         pos = min(len(truth)-1, max(0., (t-truth[0][0])*200))
         j = int(pos)
         gt = truth[j][1]*(1-pos+j)+truth[min(j+1, len(truth)-1)][1]*(pos-j)

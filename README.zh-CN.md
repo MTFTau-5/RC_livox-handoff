@@ -284,7 +284,27 @@ bash tools/drive.sh
 
 MuJoCo 右上角 `LOOP SUCCESS` 统计本轮新加入位姿图的有效回环，包括与旧地图建立的跨会话约束。`Last` 显示最近一次的历史节点与当前节点。按 `R` 或 `1` 至 `6` 会清零，终端和 `build/drive/<时间戳>/session.log` 同步输出 `LOOP_SUCCESS`。同一窗口内各轮日志用 `--- run_XX_起点 ... ---` 分隔。
 
+黄色车头箭头显示 MuJoCo 真值位姿。现在每个 5 ms 仿真步都会更新显示，不再等整帧点云生成完再插值追赶。此真值只用于界面显示，不进入 FAST-LIO2、ESKF 或图优化。
+
 使用 `bash tools/drive.sh --map online` 从空图开始驾驶。RViz2 的 `/drive/reference` 此时显示 `/lixvo/map_cloud` 转换到场地坐标后的点云。仿真真值仅用于显示和评分。正常退出或重置会将本轮地图保存在轨迹 CSV 旁的同名 `.map` 文件中，通过独立回访等稳定性检查后另存 `.stable.map`。下一轮空图模式仍从头建图。运行 `bash tools/drive.sh --map online --check` 可自动完成东侧短距离往返，检查回环计数。
+
+#### 使用已保存地图重定位
+
+可直接把在线建图保存的快照传给 `--map`。默认根据文件名 `run_XX_<起点>.map` 读取建图起点，并用当前仿真的起点构造粗略 `map_from_odom` 先验。MuJoCo 右上角会显示 `RELOCALIZING`，成功对齐后显示 `RELOCALIZED`，终端记录 `RELOCALIZATION_SUCCESS`。重定位后的图写到本轮目录的 `.aligned.map`，原始地图保持不变。
+
+```sh
+# 加载地图并打开键盘仿真
+bash tools/drive.sh --map "$PWD/build/drive/20261222_195406_018516/run_02_east.map" --start east
+
+# 无窗口自动检查重定位和全局误差
+bash tools/drive.sh --check-relocalization \
+  --map "$PWD/build/drive/20261222_195406_018516/run_02_east.map" \
+  --start east --fusion eskf --global-odom local_opt
+```
+
+若快照被重命名，添加 `--map-start east` 指明记录起点。`--blind` 会省略粗略里程计先验，用于检查全图检索。自动检查会验证跨会话回环，并统计全局轨迹误差。
+
+对 `build/drive/20261222_195406_018516/run_02_east.map` 的实测自动检查成功，记录到 `RELOCALIZATION_SUCCESS map_node=1 live_node=330`，全局首次输出为 2.30 s，XY RMSE 为 3.7 cm，最大 XY 误差为 5.5 cm，最大偏航误差为 0.33°，最大高度误差为 1.4 cm。该检查是同一东侧起点下的仿真验证。
 
 **调试时保存完整图快照**。驾驶中在另一个终端执行以下命令，无需暂停或重启仿真。
 

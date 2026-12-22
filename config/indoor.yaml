@@ -2,17 +2,17 @@ lixvo:
   ros__parameters:
     use_external_imu: false
     use_wheels: false
-    global_odom_source: eskf
+    global_odom_source: eskf #可选local_opt，eskf。前提是开启了imu
     # FAST-LIO IMU axes to level chassis axes. RC field xacro, tilted forward and up.
     lio_mount_rpy_deg: [45.0, 0.0, 90.0]
     # imu_to_body: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
     window_ms: 900
     hop_ms: 300
     max_gap_ms: 180
-    max_path_m: 1.5
+    max_path_m: 3.0
     max_turn_rad: 1.05
     voxel_m: 0.07
-    key_distance_m: 0.45
+    key_distance_m: 0.30
     key_turn_rad: 0.35
     # The navigation default uses BTC + Scan Context++. Set true only for the
     # explicit legacy build configured with WITH_RESTRICTED_DESCRIPTORS=OFF.

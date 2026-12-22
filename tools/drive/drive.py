@@ -12,12 +12,14 @@ import signal
 import struct
 import subprocess
 import sys
+from threading import Lock
 import time
 
 import glfw
 import mujoco as mj
 import numpy as np
 from plot_telemetry import plot_telemetry
+from map_frame import display_origin, odometry_prior, recording_start
 from robot import (Field, STARTS, BODY_TO_IMU, OFFSET, HEIGHT, GROUND, RISE, LANDING,
                    WHEEL_GEOMETRY, WHEEL_RADII, chassis)
 
@@ -25,11 +27,6 @@ ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT/'build'
 MAPS = {'ring': BUILD/'field/ring45_both/ros_reference.map',
         'ramps': BUILD/'field/ramps45/ros_reference.map'}
-# Approximate launch zones in map axes (m, m, deg). These are independent
-# of sensor truth. Only the zone selected by the operator is sent at reset.
-ODOM_ORIGINS = {'east': [4.5, 5.2, 90.], 'north': [-.4, 8.6, 180.],
-                'west': [-4.7, 5.2, 90.], 'south': [-.4, 0., 180.],
-                'red': [-3.75, 9.1, -90.], 'blue': [3.45, 9.1, -90.]}
 # Keyboard targets (m/s, rad/s). Keep a low gear for precise turns on L1.
 SLOW, NORMAL, FAST_DRIVE = (.8, 1.), (1.6, 1.6), (3., 2.)
 FAST = BUILD/'frontend/install/fast_lio/lib/fast_lio/fastlio_mapping'
@@ -48,9 +45,16 @@ def stop(procs, timeout=20):
 
 
 class Session:
-    def __init__(self, output, map_name, blind, fusion, global_odom_source):
+    def __init__(self, output, map_name, blind, fusion, global_odom_source, map_start=None):
         self.output = output
         self.map_name = map_name
+        self.map_start = map_start
+        self.map_path = None
+        if map_name != 'online':
+            self.map_path = MAPS.get(map_name, Path(map_name).expanduser()).resolve()
+            if map_name not in MAPS and not self.map_start:
+                self.map_start = recording_start(self.map_path)
+            subprocess.run([BUILD/'lixvo_map', 'export', self.map_path, output/'prior.ply'], check=True)
         self.blind = blind
         self.fusion = fusion
         self.global_odom_source = global_odom_source
@@ -120,9 +124,11 @@ class Session:
                      '-p', 'stable_map_path:='+str(self.telemetry.with_suffix('.stable.map'))]
             reference = '--online'
         else:
-            prior = ['-p', 'load_map:='+str(MAPS[self.map_name])]
+            prior = ['-p', 'load_map:='+str(self.map_path),
+                     '-p', 'save_path:='+str(self.telemetry.with_suffix('.aligned.map')),
+                     '-p', 'save_on_exit:=true']
             if not self.blind:
-                prior += ['-p', 'map_from_odom_xyyaw_deg:='+str(ODOM_ORIGINS[start])]
+                prior += ['-p', 'map_from_odom_xyyaw_deg:='+str(odometry_prior(start, self.map_start))]
             reference = self.output/'prior.ply'
         sensors = ['-p', 'use_external_imu:='+str(self.fusion != 'lio').lower(),
                    '-p', 'use_wheels:='+str(self.fusion == 'wheels').lower()]
@@ -142,7 +148,8 @@ class Session:
         self.workers.append(self.spawn([FAST, '--ros-args', '--params-file', ROOT/'config/mid360_indoor.yaml',
                             '-p', 'mapping.extrinsic_est_en:=false', '-p', 'mapping.extrinsic_T:=[0.0,0.0,0.0]']))
         self.bridge = self.spawn(['/usr/bin/python3', ROOT/'tools/drive/bridge.py',
-                                  reference, self.telemetry, self.fusion],
+                                  reference, self.telemetry, self.fusion,
+                                  *map(str, display_origin(self.map_start))],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.workers.append(self.bridge)
         os.set_blocking(self.bridge.stdout.fileno(), False)
@@ -181,8 +188,8 @@ class Session:
         self.log.close()
 
 
-def send_sweep(field, pipe, command):
-    samples, points = field.sweep(command)
+def send_sweep(field, pipe, command, pose_callback=None):
+    samples, points = field.sweep(command, pose_callback)
     pipe.write(struct.pack('<I', len(points))+samples.tobytes()+points.tobytes())
     pipe.flush()
 
@@ -193,29 +200,32 @@ class SweepWorker:
         self.field = field
         self.pipe = pipe
         self.robot = copy(field.robot)
-        self.previous = self.robot
-        self.updated = time.monotonic()
+        self.live_base = tuple(self.robot.base)
+        self.pose_lock = Lock()
         self.frame = 0
         self.pending = None
         self.due = 0.
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='lidar-sweep')
 
     def send(self, command):
-        send_sweep(self.field, self.pipe, command)
+        send_sweep(self.field, self.pipe, command, self.update_live_pose)
         return copy(self.field.robot)
+
+    def update_live_pose(self, base):
+        with self.pose_lock:
+            self.live_base = tuple(base)
 
     def poll(self):
         if self.pending is not None and self.pending.done():
-            self.previous = self.robot
             self.robot = self.pending.result()
-            self.updated = time.monotonic()
             self.frame += 1
             self.pending = None
 
     def display_base(self):
-        # Interpolate completed scan poses only. No prediction enters the estimator.
-        u = min(1., (time.monotonic()-self.updated)*10)
-        return tuple(a+(b-a)*u for a,b in zip(self.previous.base, self.robot.base))
+        # The worker reports every 5 ms simulation step while it integrates a sweep.
+        # This is display truth only and never enters FAST-LIO or the estimators.
+        with self.pose_lock:
+            return self.live_base
 
     def submit(self, command):
         now = time.monotonic()
@@ -345,7 +355,9 @@ class View:
              f'{sweeps.frame/10:5.1f} s    {robot.distance:.2f} m    {robot.v:+.2f} m/s    {degrees(robot.w):+.0f} deg/s\n'
              f'Rise {base[2]-GROUND:.3f} m    Nose {degrees(asin(rot[2,0])):+.1f} deg')
         stats = ['ONLINE MAPPING' if session.map_name == 'online' else
-                 session.map_name.upper()+('   BLIND START' if session.blind else '   ODOM AID')]
+                 Path(session.map_name).stem.upper()+('   BLIND START' if session.blind else '   ODOM AID')]
+        if session.map_path:
+            stats.append('RELOCALIZED' if 2 in session.status else 'RELOCALIZING')
         stats.append({'lio': 'FAST-LIO2', 'eskf': 'ESKF   G365',
                       'wheels': 'ESKF   G365 + 3 ENC'}[session.fusion])
         stats.append(f'LOOP SUCCESS  {session.loop_count}')
@@ -389,15 +401,10 @@ def check_ramp_localization(path, end):
         raise RuntimeError('Global localization outside ramp tolerances')
 
 
-def check_contact(root, output):
-    """Drive into the east corner, turn, reverse and stop without opening a GUI."""
-    field = Field(root, 'east', manual=True, eskf=True)
-    session = Session(output, 'online', False, 'eskf', 'local_opt')
-    commands = [(15, (0., 0., False)), (28, (3., 0., False)), (10, (3., -2., False)),
-                (5, (0., 0., True)), (35, (-3., 0., False)), (11, (0., 2., False)),
-                (32, (3., 0., False)), (15, (0., 0., True))]
+def run_headless(root, session, start, commands):
     try:
-        session.start('east', rviz=False)
+        field = Field(root, start, manual=True, eskf=session.fusion != 'lio')
+        session.start(start, rviz=False)
         while not session.ready:
             session.poll()
             time.sleep(.01)
@@ -408,13 +415,24 @@ def check_contact(root, output):
                 time.sleep(.08)
         end = field.frame * .1
         deadline = time.monotonic() + 3.
-        while min(session.status.get(i, (0.,))[0] for i in (1, 2, 3)) < end-.1:
+        outputs = (1, 2) if session.fusion == 'lio' else (1, 2, 3)
+        while min(session.status.get(i, (0.,))[0] for i in outputs) < end-.25:
             session.poll()
             if time.monotonic() > deadline:
-                raise RuntimeError('Missing final pose in contact test')
+                raise RuntimeError(f'Missing final pose, check {session.log.name}')
             time.sleep(.01)
     finally:
         session.close()
+    return end
+
+
+def check_contact(root, output):
+    """Drive into the east corner, turn, reverse and stop without opening a GUI."""
+    session = Session(output, 'online', False, 'eskf', 'local_opt')
+    commands = [(15, (0., 0., False)), (28, (3., 0., False)), (10, (3., -2., False)),
+                (5, (0., 0., True)), (35, (-3., 0., False)), (11, (0., 2., False)),
+                (32, (3., 0., False)), (15, (0., 0., True))]
+    run_headless(root, session, 'east', commands)
     with session.telemetry.open() as stream:
         rows = list(csv.DictReader(stream))
     for source in ('local', 'local_opt', 'global'):
@@ -431,17 +449,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--start', choices=STARTS, default='east')
     parser.add_argument('--root', type=Path, default=Path.home()/'lidar_and_robot')
-    parser.add_argument('--check', action='store_true', help='short scripted smoke test then exit')
-    parser.add_argument('--check-contact', action='store_true',
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument('--check', action='store_true', help='short scripted smoke test then exit')
+    checks.add_argument('--check-contact', action='store_true',
                         help='headless east corner regression with online mapping, ESKF and Local Opt')
-    parser.add_argument('--map', choices=[*MAPS, 'online'], default='ring',
-                        help='use a prior survey or start a new online map')
+    checks.add_argument('--check-relocalization', action='store_true',
+                        help='test global alignment and tracking against the selected map without a GUI')
+    parser.add_argument('--map', default='ring', metavar='ring|ramps|online|FILE.map',
+                        help='load a prior survey or drive snapshot, or start a new online map')
+    parser.add_argument('--map-start', choices=STARTS,
+                        help='recording zone for a renamed snapshot, independent of --start')
     parser.add_argument('--blind', action='store_true', help='omit the odometry origin for cold start')
     parser.add_argument('--fusion', choices=('lio', 'eskf', 'wheels'), default='lio',
                         help='FAST-LIO2 alone, ESKF with simulated G365, or ESKF with G365 and encoders')
     parser.add_argument('--global-odom', choices=('eskf', 'local_opt'), default='eskf',
                         help='odometry source used by the global GTSAM graph')
     args = parser.parse_args()
+    if args.check_relocalization and args.map == 'online':
+        parser.error('--check-relocalization requires an existing map')
     if args.global_odom == 'local_opt' and args.fusion == 'lio':
         parser.error('--global-odom local_opt requires --fusion eskf or wheels')
     output = BUILD/'drive'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
@@ -449,12 +474,19 @@ def main():
     os.environ['ROS_LOG_DIR'] = str(output/'ros')
     if args.check_contact:
         return check_contact(args.root, output)
-    if args.map != 'online':
-        map_path = MAPS[args.map]
-        if not map_path.is_file():
-            raise FileNotFoundError(f'{map_path} missing. Use --map online to start without a survey.')
-        subprocess.run([BUILD/'lixvo_map', 'export', map_path, output/'prior.ply'], check=True)
-    session = Session(output, args.map, args.blind, args.fusion, args.global_odom)
+    if args.map_start and (args.map in MAPS or args.map == 'online'):
+        parser.error('--map-start applies only to a drive snapshot')
+    try:
+        session = Session(output, args.map, args.blind, args.fusion, args.global_odom, args.map_start)
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        parser.error(str(exc))
+    if args.check_relocalization:
+        commands = [(25, (0., 0., False)), (43, (.8, 0., False)), (10, (0., 0., True)),
+                    (40, (-.8, 0., False)), (12, (0., 0., True))]
+        end = run_headless(args.root, session, args.start, commands)
+        if not session.loop_count:
+            raise RuntimeError('No verified cross-session constraint')
+        return check_ramp_localization(session.telemetry, end)
     view = sweeps = None
     try:
         field = Field(args.root, args.start, manual=not args.check, eskf=args.fusion != 'lio')

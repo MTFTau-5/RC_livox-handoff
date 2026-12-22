@@ -87,6 +87,19 @@ Start keyboard simulation from an empty map:
 bash tools/drive.sh --root "$PWD/handoff/assets" --map online --fusion eskf
 ```
 
+Load a saved graph snapshot and relocalize:
+
+```sh
+bash tools/drive.sh --map "$PWD/build/drive/20261222_195406_018516/run_02_east.map" --start east
+bash tools/drive.sh --check-relocalization \
+  --map "$PWD/build/drive/20261222_195406_018516/run_02_east.map" \
+  --start east --fusion eskf --global-odom local_opt
+```
+
+Snapshots named `run_XX_<zone>.map` provide their recording zone automatically. Use `--map-start <zone>` for renamed snapshots. `--blind` omits the coarse odometry prior. The automated check verifies a cross-session loop and reports global trajectory errors. The saved `run_02_east.map` passed from the same east spawn with global output at 2.30 s, 3.7 cm XY RMSE, 5.5 cm maximum XY error, 0.33° maximum yaw error and 1.4 cm maximum height error. The aligned graph is saved per run and does not replace the input snapshot.
+
+The yellow MuJoCo heading arrow is display-only ground truth. Its pose now updates at each 5 ms simulation step while a LiDAR sweep is being generated, instead of waiting for the full sweep and then interpolating behind it.
+
 Run `bash tools/drive.sh --root "$PWD/handoff/assets" --check-contact` for a headless braking and turning test near the fence. It starts with an empty map, uses the simulated G365 without wheel encoders, and feeds Local Opt poses to the global graph. All three outputs must stay within 0.30 m of the simulated XY position. The CSV, SVG and graph snapshot are saved under `build/drive/`.
 
 After changing the vendored FAST-LIO2 sources, rebuild with `bash tools/build_frontend.sh`. The indoor profile limits the fifth plane neighbour to 0.30 m for a 0.15 m map voxel. After a scan dropout, IMU propagation continues until a scan has at least 50 downsampled points. Check these settings on recorded sensor data before switching environments.
