@@ -48,19 +48,31 @@ The navigation default builds BTC and Scan Context++ so it matches the current t
 
 ## Latest simulation result
 
-**2026-12-21 — Empty-map online mapping with ESKF and Local Opt, without wheel odometry**
+**2026-12-22 — Empty-map online mapping with ESKF, Local Opt and global iSAM2, without wheel odometry**
 
-Run `build/drive/20261221_215827_211606/run_01_east`. The simulated drive lasted **267.495 s** and covered **425.16 m** according to the mapping log. The saved full graph has **625 nodes, 1,056 factors and 51 accepted loop closures**. Full and stable map snapshots were saved.
+Run `build/drive/20261222_203924_477435/run_01_east`. The simulated drive lasted **185.895 s** and covered **182.74 m** according to the mapping log. The saved full graph has **374 nodes, 642 factors and 27 accepted loop closures**. Full and stable map snapshots were saved.
 
-The table reports every valid telemetry sample against MuJoCo ground truth. `run_01_east.csv`, the SVG plot, maps and ROS log are kept in the local run directory, which Git ignores.
+The tables report every valid telemetry sample against MuJoCo ground truth. Minimum, maximum, mean and median values use absolute errors. `run_01_east.csv`, the SVG plot, maps and ROS log are kept in the local run directory, which Git ignores.
 
-| Output | Samples | Planar RMSE | Maximum planar error | Height RMSE | Yaw RMSE |
+| Output | Samples | XY min | XY max | XY mean | XY median | XY RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local ESKF | 37,100 | 0.23 cm | 11.63 cm | 5.38 cm | 5.13 cm | 5.87 cm |
+| Local Opt | 37,060 | 0.26 cm | 11.63 cm | 5.38 cm | 5.13 cm | 5.87 cm |
+| Global iSAM2 | 36,900 | 0.06 cm | 12.88 cm | **4.97 cm** | **4.58 cm** | **5.49 cm** |
+
+| Output | Height min | Height max | Height mean | Height median | Height RMSE |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Local ESKF | 53,420 | **5.96 cm** | **14.61 cm** | **1.99 cm** | **0.140°** |
-| Local Opt | 53,380 | **5.96 cm** | **14.62 cm** | **1.99 cm** | **0.139°** |
-| Global iSAM2 | 53,220 | **5.99 cm** | **15.79 cm** | **2.90 cm** | **0.322°** |
+| Local ESKF | 0.00 cm | 6.12 cm | 1.84 cm | 1.32 cm | 2.41 cm |
+| Local Opt | 0.00 cm | 6.12 cm | 1.84 cm | 1.32 cm | 2.41 cm |
+| Global iSAM2 | 0.00 cm | 10.46 cm | 3.03 cm | 2.34 cm | 4.01 cm |
 
-The backend log records one gap event during the run. Telemetry remained at 5 ms intervals through the final sample. Results are from simulation and do not establish hardware accuracy. Run `ctest --test-dir build --output-on-failure` to check the code and drive model.
+| Output | Yaw min | Yaw max | Yaw mean | Yaw median | Yaw RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Local ESKF | 0.000° | 0.450° | 0.136° | 0.126° | 0.156° |
+| Local Opt | 0.000° | 0.448° | 0.135° | 0.125° | 0.155° |
+| Global iSAM2 | 0.000° | 0.868° | 0.271° | 0.241° | 0.324° |
+
+Telemetry remained at 5 ms intervals through the final sample. Results are from simulation and do not establish hardware accuracy. Run `ctest --test-dir build --output-on-failure` to check the code and drive model.
 
 ## Quick start
 
