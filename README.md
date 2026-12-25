@@ -50,7 +50,7 @@ The navigation default builds BTC and Scan Context++ so it matches the current t
 
 **2026-12-22 — Empty-map online mapping with ESKF, Local Opt and global iSAM2, without wheel odometry**
 
-Run `build/drive/20261222_203924_477435/run_01_east`. The simulated drive lasted **185.895 s** and covered **182.74 m** according to the mapping log. The saved full graph has **374 nodes, 642 factors and 27 accepted loop closures**. Full and stable map snapshots were saved.
+Run `build/drive/20261222_203924_477435/run_01_east`. The simulated drive lasted **185.895 s** and covered **183.22 m** according to the mapping log. The saved full graph has **374 nodes, 642 factors and 27 accepted loop closures**. Full and stable map snapshots were saved.
 
 The tables report every valid telemetry sample against MuJoCo ground truth. Minimum, maximum, mean and median values use absolute errors. `run_01_east.csv`, the SVG plot, maps and ROS log are kept in the local run directory, which Git ignores.
 

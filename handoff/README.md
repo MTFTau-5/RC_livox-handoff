@@ -107,7 +107,7 @@ python3 -c "import csv, collections; p='build/drive/<时间戳>/run_01_east.csv'
 
 ## 最近一次空图 ESKF 驾驶
 
-最近会话为 `build/drive/20261222_203924_477435/`，模式为 `map=online`、`fusion=eskf`、`global_odom=local_opt`，未使用码盘。驾驶时长 185.895 s，记录里程 182.74 m。完整快照含 374 个节点、642 个因子和 27 条成功回环记录，同时保存了稳定地图快照。
+最近会话为 `build/drive/20261222_203924_477435/`，模式为 `map=online`、`fusion=eskf`、`global_odom=local_opt`，未使用码盘。驾驶时长 185.895 s，记录里程 183.22 m。完整快照含 374 个节点、642 个因子和 27 条成功回环记录，同时保存了稳定地图快照。
 
 按 CSV 全部有效样本计算相对 MuJoCo 真值的误差，最小、最大、平均和中位数均使用绝对误差。
 

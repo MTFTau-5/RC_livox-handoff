@@ -443,6 +443,28 @@ bool Slam::process(Submap s) {
         pending = Pending{s.end, proposal * s.odom.inverse()};
     }
   }
+  // Consecutive windows overlap heavily. A confirmed revisit to the same
+  // target from almost the same current pose is the same geometric evidence,
+  // so keep only the first factor during this short correlation interval.
+  if (loop) {
+    constexpr Time correlatedLoopInterval = 8 * second;
+    constexpr double correlatedLoopRadius = 1.0;
+    const Pose queryPose = nodes.back().global * d;
+    const Pose targetPose = nodes[loop->i].global;
+    for (auto it = edges.rbegin(); it != edges.rend(); ++it) {
+      if (!it->loop || !it->active || it->j < first)
+        continue;
+      if (s.end - nodes[it->j].map.end >= correlatedLoopInterval)
+        break;
+      if ((nodes[it->i].global.translation() - targetPose.translation()).norm() <
+              correlatedLoopRadius &&
+          (nodes[it->j].global.translation() - queryPose.translation()).norm() <
+              correlatedLoopRadius) {
+        loop.reset();
+        break;
+      }
+    }
+  }
   if (!key) {
     maintain(s, f);
     ++data.version;
@@ -471,8 +493,10 @@ bool Slam::process(Submap s) {
         // The sequential ESKF/LIO factors carry the coordinate prior. Accept
         // local ICP only inside a tight innovation gate and give it less graph
         // weight so it cannot pull the trajectory away from that prior.
-        if (change.translation().norm() < .07 && angle(change) < .04)
-          edges.push_back({i, j, m->z, .10, .10, false, true, m->covariance});
+        if (change.translation().norm() < .04 && angle(change) < .02)
+          // Shared point-cloud data makes this factor correlated with the
+          // sequential LIO/ESKF constraint. Keep it as a weak tie-breaker.
+          edges.push_back({i, j, m->z, .20, .20, false, true, m->covariance});
       }
       break;
     }
