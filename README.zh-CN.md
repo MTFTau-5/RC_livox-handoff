@@ -1,6 +1,6 @@
 # RC_livox-handoff
 
-**RC_lixvo 小场地建图与重定位**
+**rc-lio-graph 小场地建图与重定位**
 
 [English README](README.md)
 
@@ -41,7 +41,7 @@ RC_livox-handoff/
 
 ## 许可证模型
 
-本项目原创的 RC_lixvo 源码、配置、测试和文档使用根目录 [LICENSE](LICENSE) 中的 BSD-3-Clause。仓库是混合许可证发布，收录或改编的第三方组件仍使用各自上游许可证，详情见 [THIRD_PARTY.md](THIRD_PARTY.md) 和 `LICENSES/`。
+本项目原创的 rc-lio-graph 源码、配置、测试和文档使用根目录 [LICENSE](LICENSE) 中的 BSD-3-Clause。仓库是混合许可证发布，收录或改编的第三方组件仍使用各自上游许可证，详情见 [THIRD_PARTY.md](THIRD_PARTY.md) 和 `LICENSES/`。
 
 导航项目默认构建 BTC 和 Scan Context++，与当前测试流程保持一致。BTC 固定版本没有找到上游许可证，SC++ 适配版本采用 CC BY-NC-SA 4.0。分发或商业使用包含这些模块的版本前，应保留第三方声明并取得必要授权。只需要 legacy 特征时，可使用 `-DWITH_RESTRICTED_DESCRIPTORS=OFF`。
 
@@ -89,7 +89,7 @@ cmake -S . -B build -DWITH_ROS2=ON -DWITH_RESTRICTED_DESCRIPTORS=ON \
 cmake --build build -j4
 cmake --install build
 source build/frontend/install/setup.bash
-source build/install/share/rc_lixvo/local_setup.bash
+source build/install/share/rc-lio-graph/local_setup.bash
 ctest --test-dir build --output-on-failure
 ```
 
@@ -106,7 +106,7 @@ bash tools/drive.sh --root "$PWD/handoff/assets" --map online --fusion eskf
 实机启动 / Start with a configured Livox ROS 2 driver：
 
 ```sh
-ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
+ros2 launch rc-lio-graph indoor.launch.py save_path:="$PWD/arena.map"
 ```
 
 ## 局部 ICP、回环恢复与前端诊断
@@ -148,7 +148,7 @@ bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
 - `baseline_xy_m` 为两帧原点的水平间距，`yaw_lateral_corr` 来自调整前的 ICP 协方差。`direction_var_add` 等于 `3 × clamp((间距 − 2) / 2) × clamp((|相关系数| − 0.90) / 0.10)`，两个 `clamp` 都限制在 `[0, 1]`。沿基线方向不加此项。两个增量在偏航方向相加，`sigma_xyz`、`sigma_rot` 仍显示原始标称尺度。阈值为室内仿真的初值，实车应重新验证。
 
 ```bash
-ros2 launch rc_lixvo indoor.launch.py external_imu:=true global_odom_source:=local_opt \
+ros2 launch rc-lio-graph indoor.launch.py external_imu:=true global_odom_source:=local_opt \
   local_icp_regularization:=true btc_coarse_registration:=true frontend_health:=true \
   loop_adaptive_covariance:=true loop_long_baseline_guard:=true
 ```
@@ -218,8 +218,8 @@ MID-360 原始点云 + 内置 IMU → 官方 FAST-LIO2 → 去畸变点云和局
 ```sh
 source /opt/ros/jazzy/setup.zsh
 source build/frontend/install/setup.zsh
-source build/install/share/rc_lixvo/local_setup.zsh
-ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
+source build/install/share/rc-lio-graph/local_setup.zsh
+ros2 launch rc-lio-graph indoor.launch.py save_path:="$PWD/arena.map"
 ```
 
 - 实机需在独立终端启动已配置好 IP、时间同步和 CustomMsg 输出的 Livox ROS 2 驱动。当前机器使用官方消息定义构建了离线接口包，只支持收发和回放，不连接雷达。驱动终端应加载完整驱动的环境，避免离线同名包覆盖它。
@@ -240,7 +240,7 @@ cmake -S . -B build -DWITH_ROS2=ON -DWITH_RESTRICTED_DESCRIPTORS=ON \
 cmake --build build -j4
 cmake --install build
 source build/frontend/install/setup.zsh
-source build/install/share/rc_lixvo/local_setup.zsh
+source build/install/share/rc-lio-graph/local_setup.zsh
 ctest --test-dir build --output-on-failure
 build/lixvo_windows
 /usr/bin/python3 tests/ros_smoke.py build/lixvo_node
@@ -260,7 +260,7 @@ ros2 service call /lixvo/save std_srvs/srv/Trigger '{}'
 # 等待节点日志显示 saved 后再导出或退出
 build/lixvo_map export arena.map arena.ply
 # 结束旧进程后，启动新会话并使用另一个输出文件
-ros2 launch rc_lixvo indoor.launch.py load_map:="$PWD/arena.map" save_path:="$PWD/arena_v2.map"
+ros2 launch rc-lio-graph indoor.launch.py load_map:="$PWD/arena.map" save_path:="$PWD/arena_v2.map"
 ```
 
 保存服务返回排队结果，后台线程按一致版本写临时文件并重命名。地图含会话与节点、局部点云、支持帧时间、特征、稳定观测、词典、窗口与匹配配置、因子及优化位姿。导出按各节点优化位姿变换点云，再体素合并。加载时复用文件中的窗口和特征配置，重建检索键和倒排索引。使用 Boost 二进制格式，只加载可信、架构及序列化版本兼容的文件。设备驱动、外参、滤波参数需与录包另行归档。

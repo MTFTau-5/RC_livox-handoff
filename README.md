@@ -1,10 +1,10 @@
-# RC_livox-handoff
+# rc-lio-graph
 
-**RC_lixvo: Small-field LiDAR mapping and relocalization**
+**rc-lio-graph: Small-field LiDAR mapping and relocalization**
 
 [中文 README / Chinese documentation](README.zh-CN.md)
 
-RC_lixvo is a ROS 2 Jazzy project for Livox MID-360 online mapping and map-based relocalization. It combines the official FAST-LIO2 frontend, an optional 15-state ESKF with a parallel fixed-lag GTSAM IMU preintegration smoother, BTC + Scan Context++ place recognition, geometric verification, and a GTSAM iSAM2 Pose3 backend. The repository also includes a keyboard-driven MuJoCo + RViz2 simulator and the RC 2027 field assets needed to reproduce the demo.
+rc-lio-graph is a ROS 2 Jazzy project for Livox MID-360 online mapping and map-based relocalization. It combines the official FAST-LIO2 frontend, an optional 15-state ESKF with a parallel fixed-lag GTSAM IMU preintegration smoother, BTC + Scan Context++ place recognition, geometric verification, and a GTSAM iSAM2 Pose3 backend. The repository also includes a keyboard-driven MuJoCo + RViz2 simulator and the RC 2027 field assets needed to reproduce the demo.
 
 - **Default input:** MID-360 point cloud and built-in IMU. The backend can run directly from existing FAST-LIO2 output.
 - **Default fusion:** External M-G365 IMU with ESKF and parallel Local Opt. The global graph uses Local Opt. Wheel odometry remains disabled.
@@ -42,7 +42,7 @@ The tracked repository contains source code, documents, tests and simulation ass
 
 ## License model
 
-The original RC_lixvo code, configuration, tests and documentation use the BSD-3-Clause License in [LICENSE](LICENSE). This is a mixed-license repository. Vendored or adapted third-party components keep their own licenses and are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+The original rc-lio-graph code, configuration, tests and documentation use the BSD-3-Clause License in [LICENSE](LICENSE). This is a mixed-license repository. Vendored or adapted third-party components keep their own licenses and are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 The navigation default builds BTC and Scan Context++ so it matches the current tested pipeline. BTC has no identified upstream license in the pinned tree, and the Scan Context++ adaptation is CC BY-NC-SA 4.0. Preserve the notices and obtain the required permissions before redistributing or commercializing a build that includes them. A legacy-only build is available with `-DWITH_RESTRICTED_DESCRIPTORS=OFF`.
 
@@ -91,7 +91,7 @@ cmake -S . -B build -DWITH_ROS2=ON -DPython3_EXECUTABLE=/usr/bin/python3 \
 cmake --build build -j4
 cmake --install build
 source build/frontend/install/setup.bash
-source build/install/share/rc_lixvo/local_setup.bash
+source build/install/share/rc-lio-graph/local_setup.bash
 ctest --test-dir build --output-on-failure
 ```
 
@@ -123,7 +123,7 @@ When a run ends or you press `R` to start another run, the driver writes an SVG 
 Start with a configured Livox ROS 2 driver:
 
 ```sh
-ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
+ros2 launch rc-lio-graph indoor.launch.py save_path:="$PWD/arena.map"
 ```
 
 ## Optional registration and monitoring
@@ -158,7 +158,7 @@ The default strong threshold is six occupied bins. Reserves may use up to two fe
 For a baseline with unchanged loop weights, append `--no-loop-adaptive-covariance --no-loop-long-baseline-guard` to the driving command. To enable both adjustments through ROS 2, run
 
 ```bash
-ros2 launch rc_lixvo indoor.launch.py external_imu:=true global_odom_source:=local_opt \
+ros2 launch rc-lio-graph indoor.launch.py external_imu:=true global_odom_source:=local_opt \
   local_icp_regularization:=true btc_coarse_registration:=true frontend_health:=true \
   loop_adaptive_covariance:=true loop_long_baseline_guard:=true
 ```
