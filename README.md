@@ -34,7 +34,7 @@ RC_livox-handoff/
 ├── package.xml              # ROS 2 package manifest
 ├── README.md                # English overview
 ├── README.zh-CN.md          # Full Chinese documentation
-├── README (2).md            # Original design notes
+├── README (2).md            # Current implementation and design notes
 └── THIRD_PARTY.md           # Upstream versions, licenses and local changes
 ```
 
@@ -91,7 +91,7 @@ cmake -S . -B build -DWITH_ROS2=ON -DPython3_EXECUTABLE=/usr/bin/python3 \
 cmake --build build -j4
 cmake --install build
 source build/frontend/install/setup.bash
-source build/install/share/rc-lio-graph/local_setup.bash
+source build/install/share/rc_lixvo/local_setup.bash
 ctest --test-dir build --output-on-failure
 ```
 
@@ -123,7 +123,7 @@ When a run ends or you press `R` to start another run, the driver writes an SVG 
 Start with a configured Livox ROS 2 driver:
 
 ```sh
-ros2 launch rc-lio-graph indoor.launch.py save_path:="$PWD/arena.map"
+ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
 ```
 
 ## Optional registration and monitoring
@@ -158,7 +158,7 @@ The default strong threshold is six occupied bins. Reserves may use up to two fe
 For a baseline with unchanged loop weights, append `--no-loop-adaptive-covariance --no-loop-long-baseline-guard` to the driving command. To enable both adjustments through ROS 2, run
 
 ```bash
-ros2 launch rc-lio-graph indoor.launch.py external_imu:=true global_odom_source:=local_opt \
+ros2 launch rc_lixvo indoor.launch.py external_imu:=true global_odom_source:=local_opt \
   local_icp_regularization:=true btc_coarse_registration:=true frontend_health:=true \
   loop_adaptive_covariance:=true loop_long_baseline_guard:=true
 ```
@@ -199,7 +199,7 @@ MID-360 point cloud + built-in IMU
 - [Chinese README](README.zh-CN.md): complete build, runtime, interface, parameter and testing documentation.
 - [Handoff guide](handoff/README.md): clean setup, keyboard controls, snapshots and reproduction commands.
 - [MID-360 45° field experiment](docs/field45.md): mapping and relocalization routes, error tables and reproducibility details.
-- [Original design notes](README%20%282%29.md) and [third-party notices](THIRD_PARTY.md).
+- [Implementation and design notes](README%20%282%29.md) and [third-party notices](THIRD_PARTY.md).
 
 Current results cover synthetic replay, local ROS 2 message tests and simulation. Robot rosbags, sensor extrinsic calibration, chassis geometry, hardware ground truth and latency on the target 7840HS platform still require on-robot validation.
 
