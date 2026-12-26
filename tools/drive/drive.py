@@ -49,6 +49,8 @@ SWITCHES = {
     'btc_coarse_registration': 'retry failed loop registration with an independent BTC corner seed',
     'btc_adaptive_corners': 'supplement sparse BTC windows using a gravity-aligned projection',
     'btc_post_icp_inliers': 'recount BTC matches after reciprocal ICP and use distributed support',
+    'loop_adaptive_covariance': 'reduce XY and yaw weight for loops with weak BTC support',
+    'loop_long_baseline_guard': 'reduce coupled lateral and yaw weight on long loop baselines',
     'frontend_health': 'publish FAST-LIO2 diagnostics on /lixvo/frontend_health',
 }
 

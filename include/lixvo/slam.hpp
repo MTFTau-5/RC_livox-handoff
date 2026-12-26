@@ -131,6 +131,8 @@ struct Relocalization {
 struct SlamOptions {
   bool localIcpRegularization = false;
   bool btcCoarseRegistration = false;
+  bool loopAdaptiveCovariance = false;
+  bool loopLongBaselineGuard = false;
 };
 struct CoarseRegistrationStats {
   size_t attempts = 0, seeds = 0;
@@ -141,6 +143,14 @@ struct LoopSupport {
   int forward = 0, reverse = 0;
   bool distributed = false;
 };
+struct LoopNoise {
+  double baseline = 0, yawLateralCorrelation = 0;
+  // Added variances in normalized factor coordinates, before Graph applies D.
+  double supportVariance = 0, directionVariance = 0;
+};
+// Apply once to a newly confirmed loop. Stored edges already include the adjustment.
+LoopNoise adjustLoopCovariance(Edge &, const Pose &queryOdom, const LoopSupport &,
+                               const Config &, const SlamOptions &);
 // Evidence for exporting a reusable survey, independent of local ICP constraints.
 struct MappingProgress {
   double distance = 0;
@@ -157,6 +167,7 @@ class Slam {
   SlamOptions options;
   CoarseRegistrationStats coarse;
   LoopSupport confirmedSupport;
+  LoopNoise confirmedNoise;
   std::optional<MappingProgress> progress;
   Graph graph;
   int session = 0, first = 0;
@@ -184,6 +195,7 @@ public:
   const Snapshot &snapshot() const { return data; }
   const CoarseRegistrationStats &coarseStats() const { return coarse; }
   const LoopSupport &loopSupport() const { return confirmedSupport; }
+  const LoopNoise &loopNoise() const { return confirmedNoise; }
   const std::optional<MappingProgress> &mappingProgress() const { return progress; }
   bool removeLoop(size_t edge);
 };

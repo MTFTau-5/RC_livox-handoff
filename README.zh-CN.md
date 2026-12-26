@@ -111,12 +111,13 @@ ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
 
 ## 局部 ICP、回环恢复与前端诊断
 
-五个开关相互独立，在启动时读取。驾驶脚本使用的 `config/indoor.yaml` 默认全部开启。以下命令从空图起步，使用模拟 G365，不接码盘。ESKF 继续发布 `/lixvo/odom`，Local Opt 继续发布 `/lixvo/local_opt` 并向全局图提供位姿。
+七个开关在启动时独立读取。驾驶脚本使用的 `config/indoor.yaml` 默认全部开启。以下命令从空图起步，使用模拟 G365，不接码盘。ESKF 继续发布 `/lixvo/odom`，Local Opt 继续发布 `/lixvo/local_opt` 并向全局图提供位姿。
 
 ```bash
 bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
   --local-icp-regularization --btc-coarse-registration --frontend-health \
-  --btc-adaptive-corners --btc-post-icp-inliers
+  --btc-adaptive-corners --btc-post-icp-inliers \
+  --loop-adaptive-covariance --loop-long-baseline-guard
 ```
 
 | 驾驶参数 | ROS 2 参数 | 作用 |
@@ -124,18 +125,30 @@ bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
 | `--local-icp-regularization` | `local_icp_regularization` | 仅对在线建图中新生成的局部 ICP 边使用 `D(C + I)D`。`C` 为归一化协方差，`D` 为原有标准差对角阵。保留旋转与平移耦合，限制强方向权重。里程计边和回环边保持原权重。快照直接保存处理后的协方差，重载时不会重复加 `I`。 |
 | `--btc-coarse-registration` | `btc_coarse_registration` | 常规配准没有合格结果时，用横滚和俯仰调平 BTC 角点，由角点对独立估计平移和偏航。保留 SC++ 检索、空间筛选、双向 ICP、航向和运动门限、跨窗口确认与去重。完全盲启动在首次对齐前仍使用原有流程，避免对称场地中缺少航向参考的假回环。legacy 特征不支持此项。 |
 | `--btc-adaptive-corners` | `btc_adaptive_corners` | 保留达到 `btc_min_occupied` 的原生角点。少于 `min(24, keys)` 时，优先补充经过传感器原点的水平投影角点，再从原有投影面补充弱角点。补充点沿用 `btc_nms_m` 最小间距。 |
-| `--btc-post-icp-inliers` | `btc_post_icp_inliers` | 正反向 ICP 分别收敛后，按最终位姿进行一对一角点匹配。仅双向分布达标时，按较小的内点比例给候选加分。保留先验初值的严格几何检查和原有图因子噪声。 |
+| `--btc-post-icp-inliers` | `btc_post_icp_inliers` | 正反向 ICP 分别收敛后，按最终位姿进行一对一角点匹配。仅双向分布达标时，按较小的内点比例给候选加分。保留先验初值的严格几何检查。 |
+| `--loop-adaptive-covariance` | `loop_adaptive_covariance` | 双向 BTC 内点分布不足时，降低新回环的水平平移和偏航权重。legacy 特征跳过此项。 |
+| `--loop-long-baseline-guard` | `loop_long_baseline_guard` | 水平基线超过 2 m 且偏航与横向位移相关系数绝对值超过 0.90 时，降低垂直于基线的水平平移和偏航权重。 |
 | `--frontend-health` | `frontend_health` | 在 `/lixvo/frontend_health` 发布 `diagnostic_msgs/msg/DiagnosticArray`，每秒 5 次并在跟踪状态改变时即时发布。仅诊断，保持 ESKF、Local Opt 和全局图的更新逻辑。 |
 
-驾驶脚本加 `--no-btc-adaptive-corners --no-btc-post-icp-inliers` 可恢复原来的提取和计分方法。ROS 2 launch 默认开启这两项，其余三个开关默认关闭。加载旧地图时保留历史角点与三角形索引，新参数用于实时窗口与配准。重建地图后，历史帧与查询帧都能使用补充角点。
+驾驶脚本加 `--no-btc-adaptive-corners --no-btc-post-icp-inliers` 可恢复原来的提取和计分方法。ROS 2 launch 默认只开启自适应角点和 ICP 后重算。加载旧地图时保留历史角点与三角形索引，新参数用于实时窗口与配准。重建地图后，历史帧与查询帧都能使用补充角点。
 
 默认强角点门限为 6 层。自适应模式最多下调 2 层收集候选，最低降至 4 层，用户已设为 4 或更低时保持原值。保留原有的 50 位 BTC 编码、80 个角点和 240 个三角形上限。`key_corners` 和 `key_triangles` 输出本次新增关键帧的统计，非关键帧记为 `-1`。
 
 `LOOP_SUCCESS` 中 `seed_inliers` 和 `btc_post` 按正向/反向分别给出初值内点和最终内点。`btc_post=-1/-1` 表示未启用重算。重算要求角点距离小于 18 cm 且 Dice ≥ `min_dice`，默认 0.60。`btc_distributed=1` 要求两个方向都至少有 4 对内点，覆盖较小角点集的 12% 以上，并且两端的角点都有足够的二维分布。收敛后的对应依赖 ICP 位姿，即使数量较多，也不能据此认定 BTC 独立完成了定位。`keys` 与 `triangles` 按历史帧/当前帧排列。
 
+### 回环权重与对照实验
+
+在驾驶命令末尾加 `--no-loop-adaptive-covariance --no-loop-long-baseline-guard` 可保留原有图权重，单独去掉其中一个参数即可测试对应算法。下方 ROS 2 launch 命令显式打开两个开关。
+
+只有通过双窗口确认和去重的新回环才调整协方差。调整量在当前帧的 GTSAM Pose3 切空间内计算，使用里程计的重力方向区分水平与竖直。保留原协方差中的旋转与平移交叉项。高度、横滚和俯仰的边际方差不加噪，图优化后这些方向的误差仍可能改变。快照保存调整后的矩阵，重载和重建不会重复调整。
+
+- `support_var_add` 是弱角点支持带来的归一化方差增量。`btc_distributed=0` 时取 `2 − min(n, 4) / 4`，`n` 为正反向最终内点数的较小值。分布达标时增量为零。关闭内点重算后，仅当初值计数为 `0/0` 时加 1。
+- `baseline_xy_m` 为两帧原点的水平间距，`yaw_lateral_corr` 来自调整前的 ICP 协方差。`direction_var_add` 等于 `3 × clamp((间距 − 2) / 2) × clamp((|相关系数| − 0.90) / 0.10)`，两个 `clamp` 都限制在 `[0, 1]`。沿基线方向不加此项。两个增量在偏航方向相加，`sigma_xyz`、`sigma_rot` 仍显示原始标称尺度。阈值为室内仿真的初值，实车应重新验证。
+
 ```bash
 ros2 launch rc_lixvo indoor.launch.py external_imu:=true global_odom_source:=local_opt \
-  local_icp_regularization:=true btc_coarse_registration:=true frontend_health:=true
+  local_icp_regularization:=true btc_coarse_registration:=true frontend_health:=true \
+  loop_adaptive_covariance:=true loop_long_baseline_guard:=true
 ```
 
 在已加载 ROS 2 环境的另一个终端查看仿真诊断。自定义了 `LIXVO_SIM_DOMAIN` 时请使用相同的域。

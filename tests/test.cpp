@@ -262,7 +262,108 @@ void localCovariance() {
   Slam reloaded(regularized.snapshot(), {}, SlamOptions{true, false});
   CHECK(reloaded.snapshot().edges.back().covariance.isApprox(b.back().covariance));
 }
+void loopCovariance() {
+  Config cfg;
+  cfg.legacy = false;
+  const LoopSupport weak{5, 0, 3, 1, false}, strong{0, 0, 6, 5, true};
+  SlamOptions adaptive, guard, both;
+  adaptive.loopAdaptiveCovariance = both.loopAdaptiveCovariance = true;
+  guard.loopLongBaselineGuard = both.loopLongBaselineGuard = true;
+
+  // A tilted query and a differently oriented target. GTSAM expresses the
+  // measurement residual in query coordinates, not target or world axes.
+  Pose query = pose(0., 0., .7);
+  query.linear() *= expSO3(Vec(.19, -.27, 0));
+  const Mat worldToQuery = query.linear().transpose();
+  const Vec up = worldToQuery.col(2), side = worldToQuery.col(1);
+  Pose z = pose(0., 0., -1.3);
+  z.linear() *= expSO3(Vec(-.11, .22, 0));
+  z.translation() = z.linear() * worldToQuery * Vec(3., 0., .6);
+  Mat6 raw = Mat6::Identity();
+  raw.topRightCorner<3, 3>() = -.95 * up * side.transpose();
+  raw.bottomLeftCorner<3, 3>() = raw.topRightCorner<3, 3>().transpose();
+  const Edge original{0, 5, z, .035, .08, true, true, raw};
+  Edge e = original;
+  adjustLoopCovariance(e, query, weak, cfg, {});
+  CHECK(e.covariance == raw);
+  adjustLoopCovariance(e, query, strong, cfg, adaptive);
+  CHECK(e.covariance == raw);
+  auto w = adjustLoopCovariance(e, query, weak, cfg, adaptive);
+  CHECK(w.supportVariance == 1.75 && w.directionVariance == 0);
+  Mat6 expected = Mat6::Zero();
+  expected.topLeftCorner<3, 3>() = 1.75 * up * up.transpose();
+  expected.bottomRightCorner<3, 3>() = 1.75 * (Mat::Identity() - up * up.transpose());
+  CHECK((e.covariance - raw).isApprox(expected));
+
+  e = original;
+  auto d = adjustLoopCovariance(e, query, strong, cfg, guard);
+  CHECK(std::abs(d.baseline - 3.) < 1e-10 && std::abs(d.yawLateralCorrelation + .95) < 1e-10);
+  CHECK(d.supportVariance == 0 && std::abs(d.directionVariance - .75) < 1e-10);
+  Mat6 directional = Mat6::Zero();
+  directional.topLeftCorner<3, 3>() = .75 * up * up.transpose();
+  directional.bottomRightCorner<3, 3>() = .75 * side * side.transpose();
+  CHECK((e.covariance - raw).isApprox(directional));
+  e = original;
+  adjustLoopCovariance(e, query, weak, cfg, both);
+  CHECK((e.covariance - raw).isApprox(expected + directional));
+  CHECK(e.covariance.llt().info() == Eigen::Success);
+  CHECK(e.z.isApprox(z) && e.position == original.position && e.rotation == original.rotation);
+
+  e = original;
+  e.loop = false;
+  adjustLoopCovariance(e, query, weak, cfg, both);
+  CHECK(e.covariance == raw);
+  e = original;
+  e.covariance.setIdentity();
+  adjustLoopCovariance(e, query, strong, cfg, guard);
+  CHECK(e.covariance.isIdentity());
+  for (double length : {0., 1.9}) {
+    e = original;
+    e.z.translation() = z.linear() * worldToQuery * Vec(length, 0., 3.);
+    adjustLoopCovariance(e, query, strong, cfg, guard);
+    CHECK(e.covariance == raw);
+  }
+  cfg.legacy = true;
+  e = original;
+  adjustLoopCovariance(e, query, weak, cfg, adaptive);
+  CHECK(e.covariance == raw);
+  cfg.legacy = false;
+  cfg.btcPostIcpInliers = false;
+  CHECK(adjustLoopCovariance(e, query, weak, cfg, adaptive).supportVariance == 0.);
+  CHECK(adjustLoopCovariance(e, query, {}, cfg, adaptive).supportVariance == 1.);
+}
 #if LIXVO_HAS_RESTRICTED_DESCRIPTORS
+void weakLoopRoundTrip() {
+  Slam database;
+  CHECK(database.process(scan(second)));
+  auto old = database.snapshot();
+  // Keep SC++ and the cloud intact, but remove all matching BTC bits.
+  for (auto &key : old.nodes.front().features.keys)
+    key.bits = 0;
+  SlamOptions options;
+  options.loopAdaptiveCovariance = options.loopLongBaselineGuard = true;
+  Relocalization prior{pose()};
+  Slam normal(old, prior), adjusted(old, prior, options);
+  for (Slam *s : {&normal, &adjusted}) {
+    s->process(scan(second));
+    CHECK(!s->correction() && !s->loopNoise().supportVariance);
+    s->process(scan(2 * second));
+    CHECK(s->correction() && s->snapshot().edges.back().loop);
+  }
+  const auto &edge = adjusted.snapshot().edges.back();
+  CHECK(adjusted.loopNoise().supportVariance == 2. && !adjusted.loopNoise().directionVariance);
+  Mat6 addition = Mat6::Zero();
+  addition.diagonal() << 0., 0., 2., 2., 2., 0.;
+  CHECK((edge.covariance - normal.snapshot().edges.back().covariance).isApprox(addition));
+  auto path = (std::filesystem::temp_directory_path() /
+               ("lixvo-loop-" + std::to_string(getpid()))).string();
+  adjusted.snapshot().save(path);
+  Slam reloaded(Snapshot::load(path), {}, options);
+  std::filesystem::remove(path);
+  CHECK(reloaded.snapshot().edges.back().covariance == edge.covariance);
+  adjusted.process(scan(3 * second));
+  CHECK(!adjusted.loopNoise().supportVariance && !adjusted.loopNoise().directionVariance);
+}
 void postIcpSupport() {
   Features a, b;
   Config cfg;
@@ -449,7 +550,9 @@ int main() try {
   filter();
   frontendHealth();
   localCovariance();
+  loopCovariance();
 #if LIXVO_HAS_RESTRICTED_DESCRIPTORS
+  weakLoopRoundTrip();
   postIcpSupport();
   coarseRecovery();
 #endif

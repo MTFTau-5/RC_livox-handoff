@@ -55,6 +55,56 @@ bool near(const Vertices &a, const Vertices &b, double threshold) {
   return true;
 }
 } // namespace
+LoopNoise adjustLoopCovariance(Edge &edge, const Pose &queryOdom, const LoopSupport &support,
+                               const Config &cfg, const SlamOptions &options) {
+  LoopNoise noise;
+  if (!edge.loop || !edge.active)
+    return noise;
+
+  // Pose3 BetweenFactor uses a right perturbation at the query. Project gravity
+  // and the measured baseline into that same frame, including on ramps.
+  const Vec up = queryOdom.linear().transpose() * Vec::UnitZ();
+  const Vec baseline = edge.z.linear().transpose() * edge.z.translation();
+  Vec lateral = up.cross(baseline);
+  noise.baseline = lateral.norm();
+  Mat6 &c = edge.covariance;
+  if (noise.baseline > 1e-6) {
+    lateral /= noise.baseline;
+    // Read the raw ICP shape before adding either floor. Normalization of the
+    // two blocks cancels in the correlation coefficient.
+    const double yawVar = up.dot(c.topLeftCorner<3, 3>() * up);
+    const double sideVar = lateral.dot(c.bottomRightCorner<3, 3>() * lateral);
+    if (yawVar > 0 && sideVar > 0) {
+      const double cross = up.dot(c.topRightCorner<3, 3>() * lateral);
+      noise.yawLateralCorrelation = std::clamp(cross / std::sqrt(yawVar * sideVar), -1., 1.);
+    }
+  }
+  if (options.loopLongBaselineGuard) {
+    // Long, well-constrained baselines and short, coupled ones keep their weight.
+    const double lever = std::clamp((noise.baseline - 2.) / 2., 0., 1.);
+    const double coupling = std::clamp((std::abs(noise.yawLateralCorrelation) - .90) / .10, 0., 1.);
+    noise.directionVariance = 3. * lever * coupling;
+  }
+  if (options.loopAdaptiveCovariance && !cfg.legacy) {
+    if (cfg.btcPostIcpInliers && !support.distributed) {
+      const int pairs = std::min(support.forward, support.reverse);
+      noise.supportVariance = 2. - std::clamp(pairs / 4., 0., 1.);
+    } else if (!cfg.btcPostIcpInliers && !support.forwardSeed && !support.reverseSeed) {
+      // With recount disabled only the selected initializers are observable.
+      noise.supportVariance = 1.;
+    }
+  }
+  if (noise.supportVariance > 0 || noise.directionVariance > 0) {
+    const Mat vertical = up * up.transpose();
+    // Positive semidefinite additions keep existing cross terms and leave
+    // vertical translation, roll and pitch variances unchanged.
+    c.topLeftCorner<3, 3>() += (noise.supportVariance + noise.directionVariance) * vertical;
+    c.bottomRightCorner<3, 3>() += noise.supportVariance * (Mat::Identity() - vertical)
+                                  + noise.directionVariance * lateral * lateral.transpose();
+  }
+  return noise;
+}
+
 void MappingProgress::observe(const Snapshot &map, const Pose &predicted,
                               const std::optional<Pose> &innovation) {
   const auto &nodes = map.nodes;
@@ -306,6 +356,7 @@ void Slam::prune() {
 bool Slam::process(Submap s) {
   coarse = {};
   confirmedSupport = {};
+  confirmedNoise = {};
   if (s.frames.empty() || s.cloud.size() < 60)
     return false;
   auto &nodes = data.nodes;
@@ -570,6 +621,7 @@ bool Slam::process(Submap s) {
       localized = true;
       rebuild = true;
     }
+    confirmedNoise = adjustLoopCovariance(*loop, nodes.back().map.odom, selectedSupport, cfg, options);
     edges.push_back(*loop);
     confirmedSupport = selectedSupport;
     coarse.confirmed = coarseEvidence;

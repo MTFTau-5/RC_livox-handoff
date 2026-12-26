@@ -8,6 +8,8 @@ lixvo:
     btc_coarse_registration: true  # Independent corner seed after normal registration fails
     btc_adaptive_corners: true     # Supplement sparse BTC windows with gravity-aligned corners
     btc_post_icp_inliers: true     # Recount one-to-one BTC matches at both final ICP poses
+    loop_adaptive_covariance: true # Soften XY and yaw for weak reciprocal BTC support
+    loop_long_baseline_guard: true # Soften lateral motion and yaw for strongly coupled long loops
     frontend_health: true          # Monitor /Odometry and pre-update IMU innovations
     # FAST-LIO IMU axes to level chassis axes. RC field xacro, tilted forward and up.
     lio_mount_rpy_deg: [45.0, 0.0, 90.0]

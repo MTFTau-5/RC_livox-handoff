@@ -275,12 +275,14 @@ class Adapter : public rclcpp::Node {
             if (!edge.loop || !edge.active)
               continue;
             const auto &support = slam->loopSupport();
+            const auto &noise = slam->loopNoise();
             const bool recount = state.config.btcPostIcpInliers && !state.config.legacy;
             RCLCPP_INFO(get_logger(),
                         "LOOP_SUCCESS from_node=%d to_node=%d translation=%.3f,%.3f,%.3f "
                         "yaw=%.2fdeg sigma_xyz=%.3f sigma_rot=%.3f "
                         "seed_inliers=%d/%d btc_post=%d/%d btc_distributed=%d "
-                        "keys=%zu/%zu triangles=%zu/%zu",
+                        "keys=%zu/%zu triangles=%zu/%zu baseline_xy_m=%.3f yaw_lateral_corr=%.4f "
+                        "support_var_add=%.3f direction_var_add=%.3f",
                         edge.i, edge.j, edge.z.translation().x(), edge.z.translation().y(),
                         edge.z.translation().z(), std::atan2(edge.z(1, 0), edge.z(0, 0)) * 180. / M_PI,
                         edge.position, edge.rotation, support.forwardSeed, support.reverseSeed,
@@ -288,7 +290,8 @@ class Adapter : public rclcpp::Node {
                         support.distributed, state.nodes[edge.i].features.keys.size(),
                         state.nodes[edge.j].features.keys.size(),
                         state.nodes[edge.i].features.triangles.size(),
-                        state.nodes[edge.j].features.triangles.size());
+                        state.nodes[edge.j].features.triangles.size(), noise.baseline,
+                        noise.yawLateralCorrelation, noise.supportVariance, noise.directionVariance);
           }
           auto dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - time);
           RCLCPP_INFO(get_logger(),
@@ -536,6 +539,8 @@ public:
     SlamOptions runtime;
     runtime.localIcpRegularization = declare_parameter("local_icp_regularization", false);
     runtime.btcCoarseRegistration = declare_parameter("btc_coarse_registration", false);
+    runtime.loopAdaptiveCovariance = declare_parameter("loop_adaptive_covariance", false);
+    runtime.loopLongBaselineGuard = declare_parameter("loop_long_baseline_guard", false);
     const bool monitor = declare_parameter("frontend_health", false);
     w.width = declare_parameter<int>("window_ms", 900) * 1000000LL;
     w.hop = declare_parameter<int>("hop_ms", 300) * 1000000LL;
@@ -651,6 +656,9 @@ public:
     RCLCPP_INFO(get_logger(), "local_icp_regularization=%d btc_coarse_registration=%d frontend_health=%d",
                 runtime.localIcpRegularization, runtime.btcCoarseRegistration && !slam->snapshot().config.legacy,
                 monitor);
+    RCLCPP_INFO(get_logger(), "loop_adaptive_covariance=%d loop_long_baseline_guard=%d",
+                runtime.loopAdaptiveCovariance && !slam->snapshot().config.legacy,
+                runtime.loopLongBaselineGuard);
     if (monitor) {
       health.emplace(now().nanoseconds());
       healthPub = create_publisher<Diagnostics>("lixvo/frontend_health", 10);

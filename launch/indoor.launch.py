@@ -13,6 +13,7 @@ def generate_launch_description():
     use_sim = ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)
     switches = {'local_icp_regularization': 'false', 'btc_coarse_registration': 'false',
                 'frontend_health': 'false', 'btc_adaptive_corners': 'true',
+                'loop_adaptive_covariance': 'false', 'loop_long_baseline_guard': 'false',
                 'btc_post_icp_inliers': 'true'}
     return LaunchDescription([
         *(DeclareLaunchArgument(name, default_value=value) for name, value in switches.items()),
