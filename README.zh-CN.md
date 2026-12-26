@@ -1,4 +1,4 @@
-# RC_livox-handoff
+# RC-LIO-Graph
 
 **rc-lio-graph 小场地建图与重定位**
 
@@ -15,7 +15,7 @@
 ## 当前项目结构
 
 ```text
-RC_livox-handoff/
+RC-LIO-Graph/
 ├── .vscode/                 # VS Code build and editor settings / 构建与编辑器配置
 ├── build/                   # Local binaries and run outputs, Git-ignored / 本地产物，不上传
 ├── config/                  # SLAM, MID-360 and RViz2 configuration / 参数配置
@@ -78,8 +78,8 @@ RC_livox-handoff/
 已验证环境为 Ubuntu 24.04、ROS 2 Jazzy、Python 3.12、GTSAM 4.2、PCL、Eigen3、TBB 和 Boost.Serialization。完整依赖与仿真说明见[交接指南](handoff/README.md)。
 
 ```sh
-git clone https://github.com/MTFTau-5/RC_livox-handoff.git
-cd RC_livox-handoff
+git clone https://github.com/MTFTau-5/RC-LIO-Graph.git
+cd RC-LIO-Graph
 source /opt/ros/jazzy/setup.bash
 python3 -m pip install mujoco glfw numpy
 bash tools/build_frontend.sh

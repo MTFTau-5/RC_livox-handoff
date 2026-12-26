@@ -16,7 +16,7 @@ rc-lio-graph is a ROS 2 Jazzy project for Livox MID-360 online mapping and map-b
 ## Current repository structure
 
 ```text
-RC_livox-handoff/
+RC-LIO-Graph/
 ├── .vscode/                 # VS Code build and editor settings
 ├── build/                   # Local binaries and run outputs, Git-ignored
 ├── config/                  # SLAM, MID-360 and RViz2 configuration
@@ -81,8 +81,8 @@ The original CSV, SVG plot, snapshots, ROS log and computed `accuracy/summary.cs
 The verified environment is Ubuntu 24.04, ROS 2 Jazzy, Python 3.12, GTSAM 4.2, PCL, Eigen3, TBB and Boost.Serialization. See the [handoff guide](handoff/README.md) for full dependencies and simulator instructions.
 
 ```sh
-git clone https://github.com/MTFTau-5/RC_livox-handoff.git
-cd RC_livox-handoff
+git clone https://github.com/MTFTau-5/RC-LIO-Graph.git
+cd RC-LIO-Graph
 source /opt/ros/jazzy/setup.bash
 python3 -m pip install mujoco glfw numpy
 bash tools/build_frontend.sh
