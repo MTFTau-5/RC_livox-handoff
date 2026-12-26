@@ -1,5 +1,6 @@
 #include "btc_core.h"
 #include "lixvo/slam.hpp"
+#include <algorithm>
 #include <set>
 #include <stdexcept>
 
@@ -22,7 +23,11 @@ ConfigSetting parameters(const Config &c) {
   p.proj_image_high_inc_ = .1f;
   p.proj_dis_min_ = -1;
   p.proj_dis_max_ = 4;
+  // A lower-scoring local maximum cannot suppress a stronger one in native
+  // NMS. Collect reserves in the same pass, then apply the normal cutoff first.
   p.summary_min_thre_ = c.btcSummary;
+  if (c.btcAdaptiveCorners && c.btcSummary > 4)
+    p.summary_min_thre_ = std::max(4, c.btcSummary - 2);
   p.line_filter_enable_ = 0;
   p.useful_corner_num_ = c.roi ? c.keys * 3 : c.keys;
   p.non_max_suppression_radius_ = c.btcNms;
@@ -66,6 +71,41 @@ void prioritize(std::vector<BinaryDescriptor> &keys, const sc::Image &pc, const 
       selected.push_back(keys[i]);
   keys.swap(selected);
 }
+void selectCorners(std::vector<BinaryDescriptor> &keys, BtcDescManager &manager,
+                   const pcl::PointCloud<pcl::PointXYZI>::Ptr &input,
+                   const sc::Image &pc, const Config &c) {
+  std::vector<BinaryDescriptor> reserve;
+  if (c.btcAdaptiveCorners) {
+    auto firstWeak = std::stable_partition(keys.begin(), keys.end(), [&](const auto &k) {
+      return k.summary_ >= c.btcSummary;
+    });
+    reserve.assign(firstWeak, keys.end());
+    keys.erase(firstWeak, keys.end());
+  }
+  if (c.roi)
+    prioritize(keys, pc, c);
+  // A large reserve can displace repeatable native triangles in the fixed
+  // triangle budget. This target never truncates stronger native features.
+  const size_t target = std::min(24, c.keys);
+  if (!c.btcAdaptiveCorners || keys.size() >= target)
+    return;
+
+  // Dominant fitted planes can change between visits. Prefer a repeatable
+  // gravity projection, then fill gaps with weaker native plane maxima.
+  std::vector<BinaryDescriptor> horizontal;
+  manager.gravity_corners(input, horizontal);
+  for (auto *pool : {&horizontal, &reserve}) {
+    std::stable_sort(pool->begin(), pool->end(), binary_greater_sort);
+    for (const auto &k : *pool) {
+      if (keys.size() >= target)
+        return;
+      if (std::none_of(keys.begin(), keys.end(), [&](const auto &kept) {
+            return (kept.location_ - k.location_).squaredNorm() <= c.btcNms * c.btcNms;
+          }))
+        keys.push_back(k);
+    }
+  }
+}
 } // namespace
 Features extract(const Submap &s, const Config &c) {
   if (c.legacy)
@@ -87,8 +127,9 @@ Features extract(const Submap &s, const Config &c) {
     return f;
   auto params = parameters(c);
   BtcDescManager manager(params);
-  if (c.roi)
-    manager.select_corners = [&](auto &keys) { prioritize(keys, f.context.pc.front(), c); };
+  manager.select_corners = [&](auto &keys) {
+    selectCorners(keys, manager, input, f.context.pc.front(), c);
+  };
   std::vector<BTC> native;
   manager.GenerateBtcDescs(input, 0, native);
   const auto &corners = manager.history_binary_list_.front();

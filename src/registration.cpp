@@ -1,4 +1,5 @@
 #include "lixvo/slam.hpp"
+#include "lixvo/frontend_health.hpp"
 #include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <map>
@@ -7,6 +8,18 @@
 namespace lixvo {
 namespace {
 using Pair = std::pair<int, int>;
+bool spread(const Features &f, const std::vector<Pair> &pairs, bool query = false) {
+  Vec center = Vec::Zero();
+  for (auto [i, j] : pairs)
+    center += f.keys[query ? j : i].p;
+  center /= pairs.size();
+  Mat scatter = Mat::Zero();
+  for (auto [i, j] : pairs) {
+    Vec p = f.keys[query ? j : i].p - center;
+    scatter += p * p.transpose();
+  }
+  return Eigen::SelfAdjointEigenSolver<Mat>(scatter).eigenvalues()[1] >= .1 * pairs.size();
+}
 struct Hypothesis {
   std::array<Pair, 3> pairs;
   double cost;
@@ -245,7 +258,7 @@ std::optional<Match> refine(Pose z, int count, const Grid &grid, const Cloud &sa
       covariance = adjoint * covariance * adjoint.transpose();
       if (!normalizeBlock(0) || !normalizeBlock(3))
         return {};
-      return Match{z, count, double(n) / sample.size(), rms, covariance};
+      return Match{z, count, double(n) / sample.size(), rms, covariance, count};
     }
     Eigen::Matrix<double, 6, 1> d = -h.ldlt().solve(g);
     if (!d.allFinite() || d.norm() > .5)
@@ -258,10 +271,74 @@ std::optional<Match> refine(Pose z, int count, const Grid &grid, const Cloud &sa
   return {};
 }
 } // namespace
+CornerSupport btcCornerSupport(const Features &a, const Features &b, const Pose &z,
+                               double minDice) {
+  if (a.keys.empty() || b.keys.empty())
+    return {};
+  // Use the final pose directly. The wider prior-pair search and its relaxed
+  // Dice threshold are for initialization only.
+  std::vector<std::vector<std::pair<double, int>>> neighbors(b.keys.size());
+  for (size_t j = 0; j < b.keys.size(); ++j) {
+    const Vec p = z * b.keys[j].p;
+    for (size_t i = 0; i < a.keys.size(); ++i) {
+      const double d2 = (a.keys[i].p - p).squaredNorm();
+      if (d2 < .18 * .18 && dice(a.keys[i].bits, b.keys[j].bits) >= minDice)
+        neighbors[j].emplace_back(d2, i);
+    }
+    std::sort(neighbors[j].begin(), neighbors[j].end());
+  }
+  // Maximum-cardinality bipartite matching. Reassigning an earlier pair avoids
+  // losing a valid match when two query corners share their nearest target.
+  std::vector<int> owner(a.keys.size(), -1), seen(a.keys.size(), -1);
+  auto augment = [&](auto &&self, int j, int pass) -> bool {
+    for (auto [distance, i] : neighbors[j]) {
+      if (seen[i] == pass)
+        continue;
+      seen[i] = pass;
+      if (owner[i] < 0 || self(self, owner[i], pass)) {
+        owner[i] = j;
+        return true;
+      }
+    }
+    return false;
+  };
+  for (int j = 0; j < int(b.keys.size()); ++j)
+    augment(augment, j, j);
+  std::vector<Pair> pairs;
+  for (int i = 0; i < int(owner.size()); ++i)
+    if (owner[i] >= 0)
+      pairs.emplace_back(i, owner[i]);
+  const bool distributed = pairs.size() >= 4 &&
+                           pairs.size() >= .12 * std::min(a.keys.size(), b.keys.size()) &&
+                           spread(a, pairs) && spread(b, pairs, true);
+  return {int(pairs.size()), distributed};
+}
+
+GeometryHealth geometryHealth(const Submap &s) {
+  GeometryHealth result;
+  result.stamp = s.end;
+  Mat information = Mat::Zero();
+  for (const auto &[id, plane] : planes(s.cloud)) {
+    if (plane.normal.isZero())
+      continue;
+    information.noalias() += plane.normal * plane.normal.transpose();
+    ++result.planes;
+  }
+  if (result.planes) {
+    Eigen::SelfAdjointEigenSolver<Mat> eigen(information);
+    if (eigen.info() == Eigen::Success && eigen.eigenvalues()[2] > 0.) {
+      result.ratio = std::max(0., eigen.eigenvalues()[0] / eigen.eigenvalues()[2]);
+      result.weakest = eigen.eigenvectors().col(0);
+    }
+  }
+  return result;
+}
+
 std::vector<Match> verifyCandidates(const Features &a, const Cloud &target, const Features &b,
                                     const Cloud &source, const Config &cfg,
-                                    std::optional<Pose> initial) {
-  auto all = hypotheses(a, b, cfg.minDice);
+                                    std::optional<Pose> initial, bool seededOnly) {
+  // The recovery pass has already tried all triangle hypotheses in the main pass.
+  auto all = seededOnly ? std::vector<Hypothesis>{} : hypotheses(a, b, cfg.minDice);
   struct Consensus {
     Pose z;
     int count;
@@ -313,16 +390,7 @@ std::vector<Match> verifyCandidates(const Features &a, const Cloud &target, cons
     }
     if (in.size() < 6 || in.size() < .12 * std::min(a.keys.size(), b.keys.size()))
       continue;
-    Mat scatter = Mat::Zero();
-    Vec center = Vec::Zero();
-    for (auto [i, j] : in)
-      center += a.keys[i].p;
-    center /= in.size();
-    for (auto [i, j] : in) {
-      Vec p = a.keys[i].p - center;
-      scatter += p * p.transpose();
-    }
-    if (Eigen::SelfAdjointEigenSolver<Mat>(scatter).eigenvalues()[1] < .1 * in.size())
+    if (!spread(a, in))
       continue;
     solutions.push_back({fit(a, b, in), int(in.size()), err});
   }
@@ -344,16 +412,7 @@ std::vector<Match> verifyCandidates(const Features &a, const Cloud &target, cons
           in.emplace_back(i, j);
       if (in.size() < 4 || in.size() < .12 * std::min(a.keys.size(), b.keys.size()))
         continue;
-      Mat scatter = Mat::Zero();
-      Vec center = Vec::Zero();
-      for (auto [i, j] : in)
-        center += a.keys[i].p;
-      center /= in.size();
-      for (auto [i, j] : in) {
-        Vec p = a.keys[i].p - center;
-        scatter += p * p.transpose();
-      }
-      if (Eigen::SelfAdjointEigenSolver<Mat>(scatter).eigenvalues()[1] < .1 * in.size())
+      if (!spread(a, in))
         continue;
       solutions.push_back({fit(a, b, in), int(in.size()), 0});
       break;
@@ -398,6 +457,13 @@ std::vector<Match> verifyCandidates(const Features &a, const Cloud &target, cons
     else if (result->overlap / (1 + result->rms * 3) >
              sameBasin->overlap / (1 + sameBasin->rms * 3))
       *sameBasin = *result;
+  }
+  if (cfg.btcPostIcpInliers && !cfg.legacy) {
+    for (auto &result : results) {
+      const auto support = btcCornerSupport(a, b, result.z, cfg.minDice);
+      result.inliers = support.count;
+      result.distributed = support.distributed;
+    }
   }
   std::sort(results.begin(), results.end(), [](const Match &l, const Match &r) {
     return l.overlap / (1 + l.rms * 3) > r.overlap / (1 + r.rms * 3);

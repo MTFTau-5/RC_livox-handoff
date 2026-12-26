@@ -11,7 +11,11 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     config = FindPackageShare('rc_lixvo')
     use_sim = ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)
+    switches = {'local_icp_regularization': 'false', 'btc_coarse_registration': 'false',
+                'frontend_health': 'false', 'btc_adaptive_corners': 'true',
+                'btc_post_icp_inliers': 'true'}
     return LaunchDescription([
+        *(DeclareLaunchArgument(name, default_value=value) for name, value in switches.items()),
         DeclareLaunchArgument('frontend', default_value='true'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('external_imu', default_value='false'),
@@ -26,6 +30,8 @@ def generate_launch_description():
         Node(package='rc_lixvo', executable='lixvo_node', output='screen',
              parameters=[PathJoinSubstitution([config, 'config', 'indoor.yaml']),
                          {'use_sim_time': use_sim,
+                          **{name: ParameterValue(LaunchConfiguration(name), value_type=bool)
+                             for name in switches},
                           'use_external_imu': ParameterValue(LaunchConfiguration('external_imu'), value_type=bool),
                           'global_odom_source': ParameterValue(LaunchConfiguration('global_odom_source'),
                                                                value_type=str),

@@ -109,6 +109,53 @@ bash tools/drive.sh --root "$PWD/handoff/assets" --map online --fusion eskf
 ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
 ```
 
+## 局部 ICP、回环恢复与前端诊断
+
+五个开关相互独立，在启动时读取。驾驶脚本使用的 `config/indoor.yaml` 默认全部开启。以下命令从空图起步，使用模拟 G365，不接码盘。ESKF 继续发布 `/lixvo/odom`，Local Opt 继续发布 `/lixvo/local_opt` 并向全局图提供位姿。
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --local-icp-regularization --btc-coarse-registration --frontend-health \
+  --btc-adaptive-corners --btc-post-icp-inliers
+```
+
+| 驾驶参数 | ROS 2 参数 | 作用 |
+|---|---|---|
+| `--local-icp-regularization` | `local_icp_regularization` | 仅对在线建图中新生成的局部 ICP 边使用 `D(C + I)D`。`C` 为归一化协方差，`D` 为原有标准差对角阵。保留旋转与平移耦合，限制强方向权重。里程计边和回环边保持原权重。快照直接保存处理后的协方差，重载时不会重复加 `I`。 |
+| `--btc-coarse-registration` | `btc_coarse_registration` | 常规配准没有合格结果时，用横滚和俯仰调平 BTC 角点，由角点对独立估计平移和偏航。保留 SC++ 检索、空间筛选、双向 ICP、航向和运动门限、跨窗口确认与去重。完全盲启动在首次对齐前仍使用原有流程，避免对称场地中缺少航向参考的假回环。legacy 特征不支持此项。 |
+| `--btc-adaptive-corners` | `btc_adaptive_corners` | 保留达到 `btc_min_occupied` 的原生角点。少于 `min(24, keys)` 时，优先补充经过传感器原点的水平投影角点，再从原有投影面补充弱角点。补充点沿用 `btc_nms_m` 最小间距。 |
+| `--btc-post-icp-inliers` | `btc_post_icp_inliers` | 正反向 ICP 分别收敛后，按最终位姿进行一对一角点匹配。仅双向分布达标时，按较小的内点比例给候选加分。保留先验初值的严格几何检查和原有图因子噪声。 |
+| `--frontend-health` | `frontend_health` | 在 `/lixvo/frontend_health` 发布 `diagnostic_msgs/msg/DiagnosticArray`，每秒 5 次并在跟踪状态改变时即时发布。仅诊断，保持 ESKF、Local Opt 和全局图的更新逻辑。 |
+
+驾驶脚本加 `--no-btc-adaptive-corners --no-btc-post-icp-inliers` 可恢复原来的提取和计分方法。ROS 2 launch 默认开启这两项，其余三个开关默认关闭。加载旧地图时保留历史角点与三角形索引，新参数用于实时窗口与配准。重建地图后，历史帧与查询帧都能使用补充角点。
+
+默认强角点门限为 6 层。自适应模式最多下调 2 层收集候选，最低降至 4 层，用户已设为 4 或更低时保持原值。保留原有的 50 位 BTC 编码、80 个角点和 240 个三角形上限。`key_corners` 和 `key_triangles` 输出本次新增关键帧的统计，非关键帧记为 `-1`。
+
+`LOOP_SUCCESS` 中 `seed_inliers` 和 `btc_post` 按正向/反向分别给出初值内点和最终内点。`btc_post=-1/-1` 表示未启用重算。重算要求角点距离小于 18 cm 且 Dice ≥ `min_dice`，默认 0.60。`btc_distributed=1` 要求两个方向都至少有 4 对内点，覆盖较小角点集的 12% 以上，并且两端的角点都有足够的二维分布。收敛后的对应依赖 ICP 位姿，即使数量较多，也不能据此认定 BTC 独立完成了定位。`keys` 与 `triangles` 按历史帧/当前帧排列。
+
+```bash
+ros2 launch rc_lixvo indoor.launch.py external_imu:=true global_odom_source:=local_opt \
+  local_icp_regularization:=true btc_coarse_registration:=true frontend_health:=true
+```
+
+在已加载 ROS 2 环境的另一个终端查看仿真诊断。自定义了 `LIXVO_SIM_DOMAIN` 时请使用相同的域。
+
+```bash
+ROS_DOMAIN_ID="${LIXVO_SIM_DOMAIN:-117}" ros2 topic echo /lixvo/frontend_health
+```
+
+- `lixvo/FAST-LIO2` 在激光位姿的时间戳读取 ESKF 更新前的预测。位置创新超过 0.20 m、旋转创新超过 0.12 rad、推算速度超过 8 m/s 或角速度超过 6 rad/s、帧间隔超过 0.30 s、时间戳倒退或重复、无效位姿及拒收都会触发 `DEGRADED`。连续 3 次异常或 1 s 无更新进入 `LOST`，启动等待限时为 3 s。连续 5 次正常后恢复 `OK`。`unhealthy_s` 给出异常持续时间。未接外置 IMU 时创新显示 `n/a`。暂停仿真也可能触发超时。
+- `lixvo/window_geometry` 对窗口平面法向累积 `Σ nnᵀ`。少于 10 个有效平面体素时报告 `SPARSE`，最小与最大特征值之比低于 0.01 时报告 `DEGENERATE`。`weak_body_x/y/z` 给出车体系中一个约束最弱的平移方向。几何退化与跟踪故障分开报告，阈值需用实车数据校准。
+- 日志中 `BTC_COARSE` 的 `attempts` 和 `seeds` 表示本窗口尝试的目标数和成功生成的初值数。`proposed=1` 表示有合格提议。`confirmed=1` 表示最终入图回环的两个确认窗口中至少一个使用了粗配准。回环总数仍以 `LOOP_SUCCESS` 为准。
+
+### 用历史快照复测 BTC
+
+```bash
+build/lixvo_coarse_replay build/drive/20261222_203924_477435/run_01_east.map > build/btc_replay.csv
+```
+
+工具可一次传入多份单场次 BTC 快照。对每条已保存的回环，只用当时满足时间排除条件的历史节点重建地图，关闭词袋投票。给参考位姿加入 X 方向 1 m 和偏航 10° 的误差，再用当前窗口及 4 s 内首个不共享扫描的后续关键帧尝试重定位。`enabled=0/1` 分别为关闭和开启粗配准，`aligned` 表示是否确认，`error_m` 和 `error_deg` 是相对保存回环的三维平移和旋转差异。样本来自历史成功回环，不能据此外推实车成功率或误配率。
+
 ## 当前架构
 
 ```text

@@ -33,6 +33,12 @@ header = '''#pragma once
     section(h, 'double binary_similarity', 'void publish_std') + \
     section(h, 'class BtcDescManager', '  // search result') + '''
   std::function<void(std::vector<BinaryDescriptor>&)> select_corners;
+  // The adapter supplies a gravity-leveled cloud. Reuse the native projection
+  // and 50-bin descriptor on the horizontal plane through the sensor.
+  void gravity_corners(const pcl::PointCloud<pcl::PointXYZI>::Ptr &cloud,
+                       std::vector<BinaryDescriptor> &out) {
+    extract_binary(Eigen::Vector3d::Zero(), Eigen::Vector3d::UnitZ(), cloud, out);
+  }
 ''' + section(h, ' private:', '  // Select a specified') + '};\n'
 header = header.replace('int64 operator()', 'int64_t operator()')
 body = '#include "btc_core.h"\n' + section(cpp, 'double binary_similarity', 'void publish_binary') + \

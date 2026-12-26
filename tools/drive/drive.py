@@ -44,8 +44,17 @@ def stop(procs, timeout=20):
             proc.wait()
 
 
+SWITCHES = {
+    'local_icp_regularization': 'add a covariance floor to new local ICP factors',
+    'btc_coarse_registration': 'retry failed loop registration with an independent BTC corner seed',
+    'btc_adaptive_corners': 'supplement sparse BTC windows using a gravity-aligned projection',
+    'btc_post_icp_inliers': 'recount BTC matches after reciprocal ICP and use distributed support',
+    'frontend_health': 'publish FAST-LIO2 diagnostics on /lixvo/frontend_health',
+}
+
+
 class Session:
-    def __init__(self, output, map_name, blind, fusion, global_odom_source, map_start=None):
+    def __init__(self, output, map_name, blind, fusion, global_odom_source, map_start=None, switches=None):
         self.output = output
         self.map_name = map_name
         self.map_start = map_start
@@ -58,6 +67,7 @@ class Session:
         self.blind = blind
         self.fusion = fusion
         self.global_odom_source = global_odom_source
+        self.switches = switches or {}
         self.workers = []
         self.log = (output/'session.log').open('a')
         self.rviz = None
@@ -132,6 +142,8 @@ class Session:
             reference = self.output/'prior.ply'
         sensors = ['-p', 'use_external_imu:='+str(self.fusion != 'lio').lower(),
                    '-p', 'use_wheels:='+str(self.fusion == 'wheels').lower()]
+        for name, enabled in self.switches.items():
+            sensors += ['-p', f'{name}:={str(enabled).lower()}']
         if self.fusion == 'wheels':
             sensors += ['-p', 'wheel_geometry:='+str(WHEEL_GEOMETRY.ravel().tolist()),
                         '-p', 'wheel_radii:='+str(WHEEL_RADII.tolist()),
@@ -426,9 +438,9 @@ def run_headless(root, session, start, commands):
     return end
 
 
-def check_contact(root, output):
+def check_contact(root, output, switches=None):
     """Drive into the east corner, turn, reverse and stop without opening a GUI."""
-    session = Session(output, 'online', False, 'eskf', 'local_opt')
+    session = Session(output, 'online', False, 'eskf', 'local_opt', switches=switches)
     commands = [(15, (0., 0., False)), (28, (3., 0., False)), (10, (3., -2., False)),
                 (5, (0., 0., True)), (35, (-3., 0., False)), (11, (0., 2., False)),
                 (32, (3., 0., False)), (15, (0., 0., True))]
@@ -464,7 +476,11 @@ def main():
                         help='FAST-LIO2 alone, ESKF with simulated G365, or ESKF with G365 and encoders')
     parser.add_argument('--global-odom', choices=('eskf', 'local_opt'), default='eskf',
                         help='odometry source used by the global GTSAM graph')
+    for name, help_text in SWITCHES.items():
+        parser.add_argument('--'+name.replace('_', '-'), action=argparse.BooleanOptionalAction,
+                            default=None, help=help_text)
     args = parser.parse_args()
+    switches = {k: getattr(args, k) for k in SWITCHES if getattr(args, k) is not None}
     if args.check_relocalization and args.map == 'online':
         parser.error('--check-relocalization requires an existing map')
     if args.global_odom == 'local_opt' and args.fusion == 'lio':
@@ -473,11 +489,12 @@ def main():
     output.mkdir(parents=True)
     os.environ['ROS_LOG_DIR'] = str(output/'ros')
     if args.check_contact:
-        return check_contact(args.root, output)
+        return check_contact(args.root, output, switches)
     if args.map_start and (args.map in MAPS or args.map == 'online'):
         parser.error('--map-start applies only to a drive snapshot')
     try:
-        session = Session(output, args.map, args.blind, args.fusion, args.global_odom, args.map_start)
+        session = Session(output, args.map, args.blind, args.fusion, args.global_odom,
+                          args.map_start, switches)
     except (ValueError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
     if args.check_relocalization:

@@ -124,6 +124,34 @@ Start with a configured Livox ROS 2 driver:
 ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
 ```
 
+## Optional registration and monitoring
+
+The driving simulator enables all five switches in `config/indoor.yaml`. Each can be overridden independently at startup. This example starts without a map or wheel encoders. ESKF and Local Opt both publish, and the graph consumes Local Opt poses.
+
+```bash
+bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
+  --local-icp-regularization --btc-coarse-registration --frontend-health \
+  --btc-adaptive-corners --btc-post-icp-inliers
+```
+
+| Driver switch | ROS 2 parameter | Effect |
+|---|---|---|
+| `--local-icp-regularization` | `local_icp_regularization` | Uses `D(C + I)D` for new local ICP edges during online mapping. `C` is the normalized covariance and `D` contains the original standard deviations. Cross terms are preserved. Reloading snapshots leaves stored edges unchanged. |
+| `--btc-coarse-registration` | `btc_coarse_registration` | Retries failed registrations using gravity-leveled BTC corner pairs to estimate yaw and translation independently. Retains spatial retrieval, reciprocal ICP, motion and heading gates, two-window confirmation and deduplication. Blind starts use the original pipeline until an alignment exists. Requires BTC features. |
+| `--btc-adaptive-corners` | `btc_adaptive_corners` | Keeps strong native BTC corners. Below `min(24, keys)`, adds maxima from a horizontal projection through the sensor, then weaker native plane maxima. Enforces `btc_nms_m` spacing on additions. |
+| `--btc-post-icp-inliers` | `btc_post_icp_inliers` | Recounts one-to-one corner matches at both final ICP poses. The smaller inlier fraction contributes a bounded ranking bonus when both directions have distributed support. Prior-only starts retain strict geometry gates. Graph noise stays unchanged. |
+| `--frontend-health` | `frontend_health` | Publishes `diagnostic_msgs/msg/DiagnosticArray` on `/lixvo/frontend_health` at 5 Hz and on tracking transitions. Reports timing, rejected updates, pre-correction ESKF innovations and window geometry, without changing fusion or graph weights. |
+
+Use `--no-btc-adaptive-corners --no-btc-post-icp-inliers` to restore the original extraction and scoring. The ROS 2 launch file enables these two options by default and disables the other three. For example, use `ros2 launch rc_lixvo indoor.launch.py external_imu:=true global_odom_source:=local_opt frontend_health:=true`. To inspect the simulator from a ROS 2 shell, use `ROS_DOMAIN_ID="${LIXVO_SIM_DOMAIN:-117}" ros2 topic echo /lixvo/frontend_health`.
+
+The default strong threshold is six occupied bins. Reserves may use up to two fewer bins, down to four. Thresholds already at or below four stay unchanged. The 50-bit descriptors and default caps of 80 corners and 240 triangles are unchanged. Loading an existing map preserves historical descriptors and track indices. Only live windows get new corners until the map is rebuilt. `key_corners` and `key_triangles` report the new keyframe counts or `-1` when no keyframe was added.
+
+`LOOP_SUCCESS` reports forward/reverse `seed_inliers` and `btc_post` counts. `btc_post=-1/-1` means recounting is disabled. Final matches require distance below 18 cm and Dice ≥ `min_dice` (default 0.60). `btc_distributed=1` requires both directions to have at least four pairs, at least 12% of the smaller set, and adequate spread along two axes in both frames. These matches depend on the ICP solution and cannot establish independent BTC localization. `keys` and `triangles` show historical/current counts.
+
+`FRONTEND_HEALTH` logs tracking transitions. Three consecutive faults or one second without updates trigger `LOST`. Five healthy updates clear the warning. Geometry warnings are independent of tracking. Pausing the simulator can trigger a timeout. `BTC_COARSE` reports attempts, generated seeds, proposals and confirmations. `confirmed=1` means at least one of the two windows used recovery. Count accepted loops using `LOOP_SUCCESS`.
+
+Run `build/lixvo_coarse_replay survey.map [more.map ...] > build/btc_replay.csv` to compare recovery on single-session BTC snapshots. The tool reconstructs the eligible map prefix without vocabulary votes, offsets the initial pose by 1 m along X and 10° in yaw, and tries two non-overlapping windows within four seconds. Errors measure agreement with previously accepted loops. This selected sample cannot establish field accuracy or false-positive rates.
+
 ## Architecture
 
 ```text

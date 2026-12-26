@@ -7,7 +7,7 @@
 #include <fstream>
 
 #include <boost/serialization/version.hpp>
-BOOST_CLASS_VERSION(lixvo::Config, 1)
+BOOST_CLASS_VERSION(lixvo::Config, 2)
 BOOST_CLASS_VERSION(lixvo::Features, 1)
 BOOST_CLASS_VERSION(lixvo::Edge, 1)
 namespace boost::serialization {
@@ -68,6 +68,10 @@ template <class A> void serialize(A &a, Config &c, unsigned version) {
   a & c.legacy & c.btcPlanes & c.btcSummary & c.btcResolution & c.btcNms & sc.range & sc.height &
       sc.voxel & sc.shift & sc.searchRatio & sc.rings & sc.sectors & sc.longitudinal & sc.lateral &
       sc.copies & sc.shortlist & sc.countKey;
+  if (version >= 2)
+    a & c.btcAdaptiveCorners & c.btcPostIcpInliers;
+  else if constexpr (A::is_loading::value)
+    c.btcAdaptiveCorners = c.btcPostIcpInliers = false;
 }
 template <class A> void serialize(A &a, Snapshot &s, unsigned) {
   a & s.version & s.windows & s.config & s.vocab & s.nodes & s.edges & s.stable;

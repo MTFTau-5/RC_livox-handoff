@@ -3,6 +3,12 @@ lixvo:
     use_external_imu: false
     use_wheels: false
     global_odom_source: local_opt #可选local_opt，eskf。前提是开启了imu
+    # Independent session switches. All off reproduces the original pipeline.
+    local_icp_regularization: true  # Add I to each new normalized local ICP covariance
+    btc_coarse_registration: true  # Independent corner seed after normal registration fails
+    btc_adaptive_corners: true     # Supplement sparse BTC windows with gravity-aligned corners
+    btc_post_icp_inliers: true     # Recount one-to-one BTC matches at both final ICP poses
+    frontend_health: true          # Monitor /Odometry and pre-update IMU innovations
     # FAST-LIO IMU axes to level chassis axes. RC field xacro, tilted forward and up.
     lio_mount_rpy_deg: [45.0, 0.0, 90.0]
     # imu_to_body: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
@@ -18,7 +24,7 @@ lixvo:
     # explicit legacy build configured with WITH_RESTRICTED_DESCRIPTORS=OFF.
     legacy_features: false
     btc_planes: 5
-    btc_min_occupied: 6
+    btc_min_occupied: 6            # Strong corner threshold. Adaptive reserves can use 4.
     btc_resolution_m: 0.20
     btc_nms_m: 0.35
     btc_neighbors: 10

@@ -115,10 +115,52 @@ void btc() {
   c.legacy = true;
   CHECK(extract(m, c).context.pc.empty());
 }
+void sparseCorners() {
+  Config c;
+  c.btcPlanes = 1;
+  c.keys = 12;
+  c.triangles = 25;
+  Submap m;
+  for (int i = -60; i < 60; ++i)
+    for (int j = -60; j < 60; ++j)
+      m.cloud.emplace_back(i * .07, j * .07, 0.);
+  // A single floor cannot justify manufacturing corners, even in adaptive mode.
+  CHECK(extract(m, c).keys.empty());
+  for (int i = -2; i <= 2; ++i)
+    for (int j = -2; j <= 2; ++j)
+      for (int k = 1; k <= (i == 0 && j == 0 ? 10 : 4); ++k)
+        m.cloud.emplace_back(1.25 * i + .22, 1.3 * j + .17, k * .12);
+  c.btcAdaptiveCorners = false;
+  const auto original = extract(m, c);
+  CHECK(original.keys.size() == 1 && original.triangles.empty());
+  c.btcAdaptiveCorners = true;
+  const auto f = extract(m, c);
+  CHECK(f.keys.size() == size_t(c.keys) && !f.triangles.empty() &&
+        f.triangles.size() <= size_t(c.triangles));
+  CHECK(f.keys.front().p.isApprox(original.keys.front().p) &&
+        f.keys.front().bits == original.keys.front().bits);
+  for (size_t i = 0; i < f.keys.size(); ++i) {
+    CHECK(f.keys[i].score >= 4 && f.keys[i].score == __builtin_popcountll(f.keys[i].bits));
+    for (size_t j = 0; j < i; ++j)
+      CHECK((f.keys[i].p - f.keys[j].p).norm() >= c.btcNms);
+  }
+  // Change the viewpoint and retain only matches at the known transform.
+  Pose z = Pose::Identity();
+  z.linear() = expSO3(Vec(0., 0., .21));
+  z.translation() = Vec(.18, -.15, 0.);
+  for (auto &p : m.cloud)
+    p = z.inverse() * p;
+  m.odom = z;
+  const auto g = extract(m, c);
+  CHECK(btcCornerSupport(f, g, z, c.minDice).distributed);
+  c.btcAdaptiveCorners = false;
+  CHECK(!btcCornerSupport(original, extract(m, c), z, c.minDice).distributed);
+}
 int main(int argc, char **argv) try {
   CHECK(argc == 2);
   reference(argv[1]);
   btc();
+  sparseCorners();
 } catch (std::exception &e) {
   std::cerr << e.what() << '\n';
   return 1;

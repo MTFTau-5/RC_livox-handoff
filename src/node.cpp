@@ -1,6 +1,8 @@
 #include "lixvo/slam.hpp"
+#include "lixvo/frontend_health.hpp"
 #include "lixvo/local_optimizer.hpp"
 #include <condition_variable>
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -19,6 +21,7 @@ using Points = sensor_msgs::msg::PointCloud2;
 using Inertial = sensor_msgs::msg::Imu;
 using Wheels = sensor_msgs::msg::JointState;
 using Trigger = std_srvs::srv::Trigger;
+using Diagnostics = diagnostic_msgs::msg::DiagnosticArray;
 Time stamp(const std_msgs::msg::Header &h) {
   return rclcpp::Time(h.stamp).nanoseconds();
 }
@@ -27,6 +30,11 @@ class Adapter : public rclcpp::Node {
   std::unique_ptr<Windows> windows;
   Filter filter;
   LocalOptimizer localOptimizer;
+  std::optional<FrontendHealth> health;
+  std::optional<GeometryHealth> geometry;
+  FrontendHealth::Level reported = FrontendHealth::Level::Waiting;
+  rclcpp::Publisher<Diagnostics>::SharedPtr healthPub;
+  rclcpp::TimerBase::SharedPtr healthTimer;
   std::optional<Pose> localOptCorrection;
   std::optional<Time> lastImuTime;
   bool imuMode = false, started = false, graphUsesLocalOpt = false;
@@ -63,6 +71,88 @@ class Adapter : public rclcpp::Node {
   std::condition_variable ready;
   bool stop = false, save = false, awaitingRelocalization = false;
   std::thread backend;
+
+  void reportHealth(bool periodic = false) {
+    using Level = FrontendHealth::Level;
+    using Diagnostic = diagnostic_msgs::msg::DiagnosticStatus;
+    const auto &s = health->status();
+    if (!periodic && reported == s.level)
+      return;
+    Diagnostics msg;
+    msg.header.stamp = now();
+    msg.status.reserve(2);
+    auto &d = msg.status.emplace_back();
+    d.name = "lixvo/FAST-LIO2";
+    d.hardware_id = "lidar_odom";
+    switch (s.level) {
+    case Level::Waiting:
+      d.level = Diagnostic::STALE;
+      d.message = "WAITING";
+      break;
+    case Level::Ok:
+      d.level = Diagnostic::OK;
+      d.message = "OK";
+      break;
+    case Level::Degraded:
+      d.level = Diagnostic::WARN;
+      d.message = "DEGRADED";
+      break;
+    case Level::Lost:
+      d.level = Diagnostic::ERROR;
+      d.message = "LOST";
+      break;
+    }
+    auto add = [&](const char *key, std::string value) {
+      auto &entry = msg.status.back().values.emplace_back();
+      entry.key = key;
+      entry.value = std::move(value);
+    };
+    add("reason", s.reason);
+    add("stamp_ns", s.stamp ? std::to_string(*s.stamp) : "n/a");
+    add("age_s", std::to_string(s.age));
+    add("unhealthy_s", std::to_string(s.unhealthySeconds));
+    add("innovation_m", s.positionInnovation ? std::to_string(*s.positionInnovation) : "n/a");
+    add("innovation_rad", s.rotationInnovation ? std::to_string(*s.rotationInnovation) : "n/a");
+    add("consecutive_bad", std::to_string(s.bad));
+    add("consecutive_good", std::to_string(s.good));
+    add("rejected", std::to_string(s.rejected));
+    if (reported != s.level) {
+      if (s.level == Level::Ok)
+        RCLCPP_INFO(get_logger(), "FRONTEND_HEALTH OK");
+      else
+        RCLCPP_WARN(get_logger(), "FRONTEND_HEALTH %s reason=%s bad=%u rejected=%zu",
+                    d.message.c_str(), s.reason, s.bad, s.rejected);
+      reported = s.level;
+    }
+    std::optional<GeometryHealth> window;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      window = geometry;
+    }
+    auto &g = msg.status.emplace_back();
+    g.name = "lixvo/window_geometry";
+    g.hardware_id = "lidar";
+    if (!window || !s.stamp || *s.stamp - window->stamp > second || s.age >= 1.) {
+      g.level = Diagnostic::STALE;
+      g.message = "NO_RECENT_WINDOW";
+    } else {
+      g.level = window->degraded() ? Diagnostic::WARN : Diagnostic::OK;
+      g.message = window->planes < 10 ? "SPARSE" : window->degraded() ? "DEGENERATE" : "OK";
+      add("stamp_ns", std::to_string(window->stamp));
+      add("planes", std::to_string(window->planes));
+      add("min_max_ratio", std::to_string(window->ratio));
+      add("weak_body_x", std::to_string(window->weakest.x()));
+      add("weak_body_y", std::to_string(window->weakest.y()));
+      add("weak_body_z", std::to_string(window->weakest.z()));
+    }
+    healthPub->publish(msg);
+  }
+  void invalidOdom() {
+    if (health) {
+      health->invalid(now().nanoseconds());
+      reportHealth();
+    }
+  }
 
   void pair() {
     while (!clouds.empty() && !poses.empty()) {
@@ -157,9 +247,18 @@ class Adapter : public rclcpp::Node {
         for (auto &s : windows->push(std::move(scan))) {
           auto time = std::chrono::steady_clock::now();
           size_t count = s.frames.size();
+          if (healthPub) {
+            const auto info = geometryHealth(s);
+            std::lock_guard<std::mutex> lock(mutex);
+            geometry = info;
+          }
           const size_t edgesBefore = slam->snapshot().edges.size();
           bool key = slam->process(std::move(s));
           auto &state = slam->snapshot();
+          const auto &coarse = slam->coarseStats();
+          if (coarse.attempts || coarse.confirmed)
+            RCLCPP_INFO(get_logger(), "BTC_COARSE v%lu attempts=%zu seeds=%zu proposed=%d confirmed=%d",
+                        state.version, coarse.attempts, coarse.seeds, coarse.proposed, coarse.confirmed);
           const auto aligned = slam->correction();
           if (awaitingRelocalization && aligned) {
             awaitingRelocalization = false;
@@ -175,18 +274,30 @@ class Adapter : public rclcpp::Node {
             const auto &edge = state.edges[k];
             if (!edge.loop || !edge.active)
               continue;
+            const auto &support = slam->loopSupport();
+            const bool recount = state.config.btcPostIcpInliers && !state.config.legacy;
             RCLCPP_INFO(get_logger(),
                         "LOOP_SUCCESS from_node=%d to_node=%d translation=%.3f,%.3f,%.3f "
-                        "yaw=%.2fdeg sigma_xyz=%.3f sigma_rot=%.3f",
+                        "yaw=%.2fdeg sigma_xyz=%.3f sigma_rot=%.3f "
+                        "seed_inliers=%d/%d btc_post=%d/%d btc_distributed=%d "
+                        "keys=%zu/%zu triangles=%zu/%zu",
                         edge.i, edge.j, edge.z.translation().x(), edge.z.translation().y(),
                         edge.z.translation().z(), std::atan2(edge.z(1, 0), edge.z(0, 0)) * 180. / M_PI,
-                        edge.position, edge.rotation);
+                        edge.position, edge.rotation, support.forwardSeed, support.reverseSeed,
+                        recount ? support.forward : -1, recount ? support.reverse : -1,
+                        support.distributed, state.nodes[edge.i].features.keys.size(),
+                        state.nodes[edge.j].features.keys.size(),
+                        state.nodes[edge.i].features.triangles.size(),
+                        state.nodes[edge.j].features.triangles.size());
           }
           auto dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - time);
           RCLCPP_INFO(get_logger(),
-                      "v%lu scans=%zu key=%d nodes=%zu stable=%zu factors=%zu gaps=%zu backend=%.2fms",
+                      "v%lu scans=%zu key=%d nodes=%zu stable=%zu factors=%zu gaps=%zu backend=%.2fms "
+                      "key_corners=%d key_triangles=%d",
                       state.version, count, key, state.nodes.size(), state.stable.size(),
-                      state.edges.size(), windows->gaps, dt.count());
+                      state.edges.size(), windows->gaps, dt.count(),
+                      key ? int(state.nodes.back().features.keys.size()) : -1,
+                      key ? int(state.nodes.back().features.triangles.size()) : -1);
           {
             std::lock_guard<std::mutex> lock(mutex);
             correction = aligned;
@@ -280,6 +391,10 @@ class Adapter : public rclcpp::Node {
         initial.accel = prev.accel + u * (first->accel - prev.accel);
       }
       filter.start(t, p, initial);
+      if (health) {
+        health->observe(now().nanoseconds(), t, p);
+        reportHealth();
+      }
       poses[t] = p;
       future.erase(future.begin());
       started = true;
@@ -302,7 +417,15 @@ class Adapter : public rclcpp::Node {
     while (!future.empty() && future.begin()->first <= filter.current().t) {
       auto [t, p] = *future.begin();
       future.erase(future.begin());
-      if (filter.lio(t, p)) {
+      // Sample the IMU prediction at the observation stamp before ESKF
+      // correction and replay. The latest propagated state may be much newer.
+      const auto prediction = health ? filter.at(t) : std::nullopt;
+      const bool accepted = filter.lio(t, p);
+      if (health) {
+        health->observe(now().nanoseconds(), t, p, prediction, accepted);
+        reportHealth();
+      }
+      if (accepted) {
         const auto posterior = filter.stateAt(t);
         Pose graphPose = posterior ? posterior->pose : p;
         if (imuMode && posterior) {
@@ -365,6 +488,7 @@ class Adapter : public rclcpp::Node {
   void onOdom(const Odom &msg) {
     if (msg.child_frame_id != "body") {
       RCLCPP_ERROR_ONCE(get_logger(), "expected FAST-LIO2 body");
+      invalidOdom();
       return;
     }
     auto &p = msg.pose.pose.position;
@@ -372,8 +496,10 @@ class Adapter : public rclcpp::Node {
     Pose x = Pose::Identity();
     x.translation() << p.x, p.y, p.z;
     Eigen::Quaterniond q(o.w, o.x, o.y, o.z);
-    if (!x.translation().allFinite() || !(std::abs(q.norm() - 1) < .01))
+    if (!x.translation().allFinite() || !(std::abs(q.norm() - 1) < .01)) {
+      invalidOdom();
       return;
+    }
     // FAST-LIO starts in the initial IMU axes. Express both ends of the
     // relative transform in chassis axes, then shift both origins to the ESKF IMU.
     x.translation() = lioToBody * x.translation();
@@ -381,6 +507,10 @@ class Adapter : public rclcpp::Node {
     x.translation() += x.linear() * imuOffset - imuOffset;
     Time t = stamp(msg.header);
     if (!imuMode) {
+      if (health) {
+        health->observe(now().nanoseconds(), t, x);
+        reportHealth();
+      }
       poses[t] = x;
       pair();
       publish(t, x);
@@ -403,6 +533,10 @@ public:
                 Eigen::AngleAxisd(rpy[0] * rad, Vec::UnitX());
     Config c;
     WindowConfig w;
+    SlamOptions runtime;
+    runtime.localIcpRegularization = declare_parameter("local_icp_regularization", false);
+    runtime.btcCoarseRegistration = declare_parameter("btc_coarse_registration", false);
+    const bool monitor = declare_parameter("frontend_health", false);
     w.width = declare_parameter<int>("window_ms", 900) * 1000000LL;
     w.hop = declare_parameter<int>("hop_ms", 300) * 1000000LL;
     w.gap = declare_parameter<int>("max_gap_ms", 180) * 1000000LL;
@@ -420,6 +554,8 @@ public:
     c.btcSummary = declare_parameter("btc_min_occupied", c.btcSummary);
     c.btcResolution = declare_parameter("btc_resolution_m", c.btcResolution);
     c.btcNms = declare_parameter("btc_nms_m", c.btcNms);
+    c.btcAdaptiveCorners = declare_parameter("btc_adaptive_corners", c.btcAdaptiveCorners);
+    c.btcPostIcpInliers = declare_parameter("btc_post_icp_inliers", c.btcPostIcpInliers);
     c.neighbors = declare_parameter("btc_neighbors", c.neighbors);
     auto &sc = c.context;
     sc.height = declare_parameter("sc_height_m", sc.height);
@@ -456,6 +592,10 @@ public:
       throw std::invalid_argument("stable_map_path must differ from save_path");
     if (!path.empty()) {
       auto old = Snapshot::load(path);
+      // Existing map descriptors and track indices stay intact. These two
+      // session switches affect live queries and verification only.
+      old.config.btcAdaptiveCorners = c.btcAdaptiveCorners;
+      old.config.btcPostIcpInliers = c.btcPostIcpInliers;
       w = old.windows;
       if (!old.config.loops)
         throw std::runtime_error("cannot localize with loops disabled");
@@ -473,7 +613,7 @@ public:
         RCLCPP_INFO(get_logger(), "Using window odometry for relocalization, map <- odom: %.2f %.2f %.1f deg",
                     seed[0], seed[1], seed[2]);
       }
-      slam = std::make_unique<Slam>(std::move(old), options);
+      slam = std::make_unique<Slam>(std::move(old), options, runtime);
       awaitingRelocalization = true;
       RCLCPP_INFO(get_logger(), "RELOCALIZATION_SEARCH map=%s nodes=%zu factors=%zu mode=%s",
                   path.c_str(), slam->snapshot().nodes.size(), slam->snapshot().edges.size(),
@@ -496,13 +636,29 @@ public:
       const bool online = declare_parameter("online_mapping", true);
       if (!stablePath.empty() && (!online || !c.loops))
         throw std::invalid_argument("stable_map_path requires online_mapping and loops");
-      slam = std::make_unique<Slam>(c, words, w, online);
+      slam = std::make_unique<Slam>(c, words, w, online, runtime);
       if (online)
         mapCloud = create_publisher<Points>("lixvo/map_cloud", rclcpp::QoS(1).transient_local());
       RCLCPP_INFO(get_logger(), "Starting a new map, local submap optimization=%d", online);
     }
     RCLCPP_INFO(get_logger(), "feature pipeline: %s",
                 slam->snapshot().config.legacy ? "legacy r4z16" : "BTC z50 + Scan Context++");
+    if (!slam->snapshot().config.legacy)
+      RCLCPP_INFO(get_logger(), "btc_adaptive_corners=%d btc_post_icp_inliers=%d",
+                  c.btcAdaptiveCorners, c.btcPostIcpInliers);
+    if (runtime.btcCoarseRegistration && slam->snapshot().config.legacy)
+      RCLCPP_WARN(get_logger(), "BTC coarse registration unavailable with legacy features");
+    RCLCPP_INFO(get_logger(), "local_icp_regularization=%d btc_coarse_registration=%d frontend_health=%d",
+                runtime.localIcpRegularization, runtime.btcCoarseRegistration && !slam->snapshot().config.legacy,
+                monitor);
+    if (monitor) {
+      health.emplace(now().nanoseconds());
+      healthPub = create_publisher<Diagnostics>("lixvo/frontend_health", 10);
+      healthTimer = create_wall_timer(std::chrono::milliseconds(200), [this] {
+        health->poll(now().nanoseconds());
+        reportHealth(true);
+      });
+    }
     windows = std::make_unique<Windows>(w);
     tf = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
     local = create_publisher<Odom>("lixvo/odom", 10);

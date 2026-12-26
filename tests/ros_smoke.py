@@ -9,6 +9,7 @@ import time
 
 os.environ.update(ROS_AUTOMATIC_DISCOVERY_RANGE='LOCALHOST', ROS_DOMAIN_ID='103')
 import rclpy
+from diagnostic_msgs.msg import DiagnosticArray
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import PointCloud2, Imu
 from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
@@ -17,7 +18,8 @@ from std_srvs.srv import Trigger
 
 def trial(directory, imu):
     node = rclpy.create_node('lixvo_test')
-    seen, localized = [], []
+    seen, localized, health = [], [], []
+    node.create_subscription(DiagnosticArray, '/lixvo/frontend_health', health.append, 20)
     node.create_subscription(Odometry, '/lixvo/odom', seen.append, 100)
     node.create_subscription(Odometry, '/lixvo/global', localized.append, 100)
     odom = node.create_publisher(Odometry, '/Odometry', 20)
@@ -26,6 +28,8 @@ def trial(directory, imu):
     client = node.create_client(Trigger, '/lixvo/save')
     path = Path(directory) / f'{imu}.map'
     proc = subprocess.Popen([sys.argv[1], '--ros-args', '--params-file', 'config/indoor.yaml',
+                             '-p', 'global_odom_source:=' + ('local_opt' if imu else 'eskf'),
+                             '-p', f'frontend_health:={str(imu).lower()}',
                              '-p', f'use_external_imu:={str(imu).lower()}', '-p', f'save_path:={path}'])
     try:
         assert client.wait_for_service(timeout_sec=6)
@@ -55,6 +59,21 @@ def trial(directory, imu):
                 rclpy.spin_once(node, timeout_sec=.005)
         assert len(seen) >= 20 and localized, (len(seen),len(localized))
         assert abs(localized[-1].pose.pose.position.z) < .001
+        if imu:
+            until = time.monotonic() + .7
+            while time.monotonic() < until:
+                rclpy.spin_once(node, timeout_sec=.02)
+                if health and health[-1].status[1].message == 'DEGENERATE':
+                    break
+            motion, geometry = health[-1].status
+            assert motion.message == 'OK' and geometry.message == 'DEGENERATE'
+            assert float(dict((v.key, v.value) for v in motion.values)['innovation_m']) < .001
+            until = time.monotonic() + 1.5
+            while time.monotonic() < until and health[-1].status[0].message != 'LOST':
+                rclpy.spin_once(node, timeout_sec=.02)
+            assert health[-1].status[0].message == 'LOST'
+        else:
+            assert not health
         result = client.call_async(Trigger.Request())
         rclpy.spin_until_future_complete(node, result, timeout_sec=3)
         assert result.result().success, result.result().message

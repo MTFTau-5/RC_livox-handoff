@@ -1,4 +1,5 @@
 #include "lixvo/slam.hpp"
+#include "lixvo/frontend_health.hpp"
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -196,12 +197,150 @@ void registration() {
     if (p.z() == -1)
       wall.push_back(p);
   CHECK(!verify(f, wall, f, wall, c));
+  const auto geometry = geometryHealth(s);
+  CHECK(!geometry.degraded() && geometry.weakest.isUnitary());
+  Submap floor;
+  floor.cloud = wall;
+  const auto flat = geometryHealth(floor);
+  CHECK(flat.degraded() && flat.planes > 10 && std::abs(flat.weakest.z()) < .01);
+  CHECK(geometryHealth({}).degraded());
   // A seed can recover geometry when triangle matching fails. It cannot
   // supply missing constraints on a single plane.
   CHECK(!verify({}, wall, {}, wall, c, pose()));
   auto icp = verify({}, s.cloud, {}, s.cloud, c, pose(.10, -.08, .01));
   CHECK(icp && !icp->inliers && icp->z.translation().norm() < .04 && angle(icp->z) < .02);
 }
+void frontendHealth() {
+  using Level = FrontendHealth::Level;
+  FrontendHealth health(0);
+  constexpr Time dt = second / 10;
+  CHECK(health.status().level == Level::Waiting);
+  health.observe(second, 0, pose());
+  CHECK(health.status().level == Level::Ok && !health.status().positionInnovation);
+  health.observe(second + dt, dt, pose(.25), pose());
+  CHECK(health.status().level == Level::Degraded && *health.status().positionInnovation == .25);
+  health.observe(second + 2 * dt, 2 * dt, pose(0, 0, .2), pose());
+  CHECK(health.status().level == Level::Degraded && *health.status().rotationInnovation > .19);
+  health.observe(second + 3 * dt, 3 * dt, pose(), pose(), false);
+  CHECK(health.status().level == Level::Lost && health.status().rejected == 1);
+  CHECK(std::abs(health.status().unhealthySeconds - .2) < .001);
+  for (int i = 4; i <= 8; ++i) {
+    health.observe(second + i * dt, i * dt, pose(), pose());
+    CHECK(health.status().level == (i < 8 ? Level::Lost : Level::Ok));
+  }
+  CHECK(health.status().unhealthySeconds == 0.);
+  health.poll(3 * second);
+  CHECK(health.status().level == Level::Lost);
+  FrontendHealth raw(0);
+  raw.observe(0, 0, pose());
+  raw.observe(dt, dt, pose(1.));
+  CHECK(raw.status().level == Level::Degraded);
+  raw.observe(2 * dt, dt, pose());
+  CHECK(raw.status().bad == 2);
+  raw.invalid(3 * dt);
+  CHECK(raw.status().level == Level::Lost);
+}
+void localCovariance() {
+  Config cfg;
+  cfg.loops = false;
+  Slam baseline(cfg, {}, {}, true);
+  Slam regularized(cfg, {}, {}, true, SlamOptions{true, false});
+  for (auto *s : {&baseline, &regularized}) {
+    for (int i = 0; i < 3; ++i)
+      CHECK(s->process(scan((i + 1) * second, pose(.5 * i), pose(.51 * i))));
+  }
+  const auto &a = baseline.snapshot().edges;
+  const auto &b = regularized.snapshot().edges;
+  CHECK(a.size() == 4 && a.size() == b.size() && b.back().localRegistration());
+  for (size_t i = 0; i < a.size(); ++i) {
+    CHECK(a[i].z.isApprox(b[i].z));
+    if (b[i].localRegistration())
+      CHECK((b[i].covariance - a[i].covariance).isApprox(Mat6::Identity()));
+    else
+      CHECK(b[i].covariance.isApprox(a[i].covariance));
+  }
+  Slam reloaded(regularized.snapshot(), {}, SlamOptions{true, false});
+  CHECK(reloaded.snapshot().edges.back().covariance.isApprox(b.back().covariance));
+}
+#if LIXVO_HAS_RESTRICTED_DESCRIPTORS
+void postIcpSupport() {
+  Features a, b;
+  Config cfg;
+  // The first query can reach either target. The second can reach only the
+  // first. A greedy nearest-neighbor assignment would lose the second pair.
+  for (double x : {0., .25})
+    a.keys.push_back({Vec(x, 0, 0), 15, 4, 0});
+  for (double x : {.10, -.1, -.1})
+    b.keys.push_back({Vec(x, 0, 0), 15, 4, 0});
+  auto matches = btcCornerSupport(a, b, pose(), cfg.minDice);
+  CHECK(matches.count == 2 && !matches.distributed);
+  CHECK(btcCornerSupport(b, a, pose(), cfg.minDice).count == 2);
+  b.keys.front().bits = 240;
+  CHECK(btcCornerSupport(a, b, pose(), cfg.minDice).count == 1);
+  CHECK(!btcCornerSupport(a, b, pose(1), cfg.minDice).count);
+  const auto s = scan(second);
+  // Fewer than four pairs cannot fit a guided BTC seed. The prior-only ICP
+  // still has one valid, non-duplicated match at convergence.
+  auto result = verify(a, s.cloud, b, s.cloud, cfg, pose(.08, 0));
+  CHECK(result && !result->seedInliers && result->inliers == 1 && !result->distributed);
+  cfg.btcPostIcpInliers = false;
+  auto compat = verify(a, s.cloud, b, s.cloud, cfg, pose(.08, 0));
+  CHECK(compat && !compat->inliers && compat->z.isApprox(result->z));
+  cfg.btcPostIcpInliers = true;
+  a.keys.clear();
+  for (int i = 0; i < 5; ++i)
+    a.keys.push_back({Vec(i, 0, 0), Bits(1) << i, 1, 0});
+  CHECK(!btcCornerSupport(a, a, pose(), cfg.minDice).distributed);
+  a.keys.back().p.y() = 2;
+  CHECK(btcCornerSupport(a, a, pose(), cfg.minDice).distributed);
+  // An initially consistent but displaced corner set must lose its support
+  // when the surfaces pull ICP back to the identity.
+  b = a;
+  for (auto &k : b.keys)
+    k.p.x() -= .21;
+  auto moved = verify(a, s.cloud, b, s.cloud, cfg, pose(.21));
+  CHECK(moved && moved->seedInliers == 5 && !moved->inliers && !moved->distributed);
+}
+void coarseRecovery() {
+  // No triangles, unrelated odometry origins and headings, nonzero tilt.
+  Pose z = pose(1., -.6, .9);
+  z.linear() *= expSO3(Vec(.17, -.13, 0));
+  auto a = scan(second, pose(), pose(-8, 2, 1.7));
+  auto b = scan(second, z, pose(12, 10, -2) * z);
+  Features f, g;
+  for (size_t i = 0; i < 8; ++i) {
+    const Vec p(double(i % 3), double(i / 3), .1 * i);
+    f.keys.push_back({p, Bits(1) << i, 1, 0});
+    g.keys.push_back({z.inverse() * p, Bits(1) << i, 1, 0});
+  }
+  auto seed = btcCoarseSeed(f, a, g, b);
+  CHECK(seed && seed->isApprox(z, 1e-8));
+  CHECK(!btcCoarseSeed(f, a, {}, b));
+  // Force the target out of triangle retrieval. A one-metre error in the
+  // prediction keeps the true place eligible but is too large to seed ICP.
+  Slam database;
+  CHECK(database.process(scan(second)));
+  auto old = database.snapshot();
+  old.nodes.front().features.triangles.clear();
+  Relocalization prior{pose(1., 0, .17)};
+  Slam baseline(old, prior);
+  Slam recovery(old, prior, SlamOptions{false, true});
+  Slam mirrored(old, Relocalization{pose(0., 0, M_PI)}, SlamOptions{false, true});
+  Slam blind(old, {}, SlamOptions{false, true});
+  for (auto *s : {&baseline, &recovery, &mirrored, &blind}) {
+    s->process(scan(second));
+    CHECK(!s->correction());
+    s->process(scan(2 * second));
+  }
+  CHECK(!baseline.correction() && !baseline.coarseStats().attempts);
+  CHECK(!blind.correction() && !blind.coarseStats().attempts);
+  CHECK(!mirrored.correction() && mirrored.coarseStats().seeds);
+  CHECK(recovery.correction() && recovery.correction()->translation().norm() < .04);
+  CHECK(recovery.coarseStats().confirmed && recovery.snapshot().edges.back().loop);
+  CHECK(recovery.loopSupport().distributed && recovery.loopSupport().forward >= 4 &&
+        recovery.loopSupport().reverse >= 4);
+}
+#endif
 void retrieval() {
   // Force SC++ to choose just one historical place without vocabulary votes.
   Config cfg;
@@ -244,7 +383,9 @@ void mapping() {
   std::filesystem::remove(path);
   CHECK(old.version == slam.snapshot().version && !old.fused().empty());
   CHECK(old.config.legacy == (LIXVO_HAS_RESTRICTED_DESCRIPTORS == 0) &&
-        old.config.btcPlanes == cfg.btcPlanes);
+        old.config.btcPlanes == cfg.btcPlanes &&
+        old.config.btcAdaptiveCorners == cfg.btcAdaptiveCorners &&
+        old.config.btcPostIcpInliers == cfg.btcPostIcpInliers);
 #if LIXVO_HAS_RESTRICTED_DESCRIPTORS
   CHECK(old.nodes.front().features.context.pc.front().invariant ==
         slam.snapshot().nodes.front().features.context.pc.front().invariant);
@@ -306,6 +447,12 @@ void mapping() {
 int main() try {
   windows();
   filter();
+  frontendHealth();
+  localCovariance();
+#if LIXVO_HAS_RESTRICTED_DESCRIPTORS
+  postIcpSupport();
+  coarseRecovery();
+#endif
   registration();
   retrieval();
   mapping();
