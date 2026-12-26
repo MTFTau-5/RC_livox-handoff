@@ -7,7 +7,7 @@
 RC_lixvo is a ROS 2 Jazzy project for Livox MID-360 online mapping and map-based relocalization. It combines the official FAST-LIO2 frontend, an optional 15-state ESKF with a parallel fixed-lag GTSAM IMU preintegration smoother, BTC + Scan Context++ place recognition, geometric verification, and a GTSAM iSAM2 Pose3 backend. The repository also includes a keyboard-driven MuJoCo + RViz2 simulator and the RC 2027 field assets needed to reproduce the demo.
 
 - **Default input:** MID-360 point cloud and built-in IMU. The backend can run directly from existing FAST-LIO2 output.
-- **Optional fusion:** External M-G365 IMU and three-wheel odometry, both disabled by default.
+- **Default fusion:** External M-G365 IMU with ESKF and parallel Local Opt. The global graph uses Local Opt. Wheel odometry remains disabled.
 - **Main outputs:** Local and global poses, an online map cloud, reusable map snapshots, and the `map → odom` correction.
 - **Handoff guide:** [handoff/README.md](handoff/README.md).
 - **Detailed field experiment:** [docs/field45.md](docs/field45.md).
@@ -128,6 +128,8 @@ ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
 
 ## Optional registration and monitoring
 
+Run `bash tools/drive.sh --map online` to use the default ESKF fusion and Local Opt graph input. For FAST-LIO2 output without external IMU fusion, use `--fusion lio`. This automatically selects the `eskf` output path, which carries FAST-LIO2 poses in that mode.
+
 The driving simulator enables all seven switches in `config/indoor.yaml`. Each can be overridden independently at startup. This example starts without a map or wheel encoders. ESKF and Local Opt both publish, and the graph consumes Local Opt poses.
 
 ```bash
@@ -147,7 +149,7 @@ bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
 | `--loop-long-baseline-guard` | `loop_long_baseline_guard` | Reduces cross-baseline translation and yaw weight when horizontal separation exceeds 2 m and absolute yaw–lateral correlation exceeds 0.90. |
 | `--frontend-health` | `frontend_health` | Publishes `diagnostic_msgs/msg/DiagnosticArray` on `/lixvo/frontend_health` at 5 Hz and on tracking transitions. Reports timing, rejected updates, pre-correction ESKF innovations and window geometry, without changing fusion or graph weights. |
 
-Use `--no-btc-adaptive-corners --no-btc-post-icp-inliers` to restore the original extraction and scoring. The ROS 2 launch file enables only adaptive corners and post-ICP recounting by default. To inspect the simulator from a ROS 2 shell, use `ROS_DOMAIN_ID="${LIXVO_SIM_DOMAIN:-117}" ros2 topic echo /lixvo/frontend_health`.
+Use `--no-btc-adaptive-corners --no-btc-post-icp-inliers` to restore the original extraction and scoring. The ROS 2 launch file also enables all seven switches, external IMU fusion and Local Opt graph input by default. To inspect the simulator from a ROS 2 shell, use `ROS_DOMAIN_ID="${LIXVO_SIM_DOMAIN:-117}" ros2 topic echo /lixvo/frontend_health`.
 
 The default strong threshold is six occupied bins. Reserves may use up to two fewer bins, down to four. Thresholds already at or below four stay unchanged. The 50-bit descriptors and default caps of 80 corners and 240 triangles are unchanged. Loading an existing map preserves historical descriptors and track indices. Only live windows get new corners until the map is rebuilt. `key_corners` and `key_triangles` report the new keyframe counts or `-1` when no keyframe was added.
 
@@ -201,4 +203,4 @@ MID-360 point cloud + built-in IMU
 
 Current results cover synthetic replay, local ROS 2 message tests and simulation. Robot rosbags, sensor extrinsic calibration, chassis geometry, hardware ground truth and latency on the target 7840HS platform still require on-robot validation.
 
-With external IMU fusion enabled, `/lixvo/local_opt` is a parallel fixed-lag smoother. It estimates Pose3, velocity and IMU bias using raw external IMU preintegration and robust FAST-LIO pose factors. It marginalizes expired states with a linearized Schur complement that retains the joint pose, velocity and bias covariance. `/lixvo/odom` remains the ESKF output. Set `global_odom_source` to `local_opt` to feed smoother poses into local ICP and the global graph. The default is `eskf`.
+With external IMU fusion enabled, `/lixvo/local_opt` is a parallel fixed-lag smoother. It estimates Pose3, velocity and IMU bias using raw external IMU preintegration and robust FAST-LIO pose factors. It marginalizes expired states with a linearized Schur complement that retains the joint pose, velocity and bias covariance. `/lixvo/odom` remains the ESKF output. Set `global_odom_source` to `local_opt` to feed smoother poses into local ICP and the global graph. The shipped YAML, launch file and simulator default to `local_opt`. A node started without a parameter file retains the `eskf` fallback.

@@ -7,7 +7,7 @@
 本项目面向 ROS 2 Jazzy、Livox MID-360 的小场地在线建图与基于先验地图的重定位。系统由官方 FAST-LIO2 前端、可选 15 状态 ESKF、并行固定时滞 IMU 预积分优化器、BTC + Scan Context++ 场景检索、几何验证和 GTSAM iSAM2 Pose3 后端组成，并附带 MuJoCo + RViz2 键盘仿真及 RC 2027 场地资源。
 
 - **默认输入**：MID-360 点云与雷达内置 IMU；已有 FAST-LIO2 输出时可只运行后端。
-- **可选融合**：外置 M-G365 IMU 与三轮码盘，默认关闭。
+- **默认融合**：外置 M-G365 IMU 配合 ESKF，并行运行 Local Opt，全局图默认接入 Local Opt。三轮码盘默认关闭。
 - **主要输出**：局部与全局位姿、在线点云、可保存和重新加载的地图、`map → odom` 修正。
 - **交接指南**：[handoff/README.md](handoff/README.md)。
 - **场地实验详情**：[docs/field45.md](docs/field45.md)。
@@ -111,6 +111,8 @@ ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
 
 ## 局部 ICP、回环恢复与前端诊断
 
+运行 `bash tools/drive.sh --map online` 即默认使用 ESKF 融合和 Local Opt 图输入。需要关闭外置 IMU 融合时使用 `--fusion lio`，脚本会自动选择发布 FAST-LIO2 位姿的 `eskf` 输出路径。
+
 七个开关在启动时独立读取。驾驶脚本使用的 `config/indoor.yaml` 默认全部开启。以下命令从空图起步，使用模拟 G365，不接码盘。ESKF 继续发布 `/lixvo/odom`，Local Opt 继续发布 `/lixvo/local_opt` 并向全局图提供位姿。
 
 ```bash
@@ -130,7 +132,7 @@ bash tools/drive.sh --map online --fusion eskf --global-odom local_opt \
 | `--loop-long-baseline-guard` | `loop_long_baseline_guard` | 水平基线超过 2 m 且偏航与横向位移相关系数绝对值超过 0.90 时，降低垂直于基线的水平平移和偏航权重。 |
 | `--frontend-health` | `frontend_health` | 在 `/lixvo/frontend_health` 发布 `diagnostic_msgs/msg/DiagnosticArray`，每秒 5 次并在跟踪状态改变时即时发布。仅诊断，保持 ESKF、Local Opt 和全局图的更新逻辑。 |
 
-驾驶脚本加 `--no-btc-adaptive-corners --no-btc-post-icp-inliers` 可恢复原来的提取和计分方法。ROS 2 launch 默认只开启自适应角点和 ICP 后重算。加载旧地图时保留历史角点与三角形索引，新参数用于实时窗口与配准。重建地图后，历史帧与查询帧都能使用补充角点。
+驾驶脚本加 `--no-btc-adaptive-corners --no-btc-post-icp-inliers` 可恢复原来的提取和计分方法。ROS 2 launch 同样默认开启这七项、外置 IMU 融合和 Local Opt 图输入。加载旧地图时保留历史角点与三角形索引，新参数用于实时窗口与配准。重建地图后，历史帧与查询帧都能使用补充角点。
 
 默认强角点门限为 6 层。自适应模式最多下调 2 层收集候选，最低降至 4 层，用户已设为 4 或更低时保持原值。保留原有的 50 位 BTC 编码、80 个角点和 240 个三角形上限。`key_corners` 和 `key_triangles` 输出本次新增关键帧的统计，非关键帧记为 `-1`。
 
@@ -222,7 +224,7 @@ ros2 launch rc_lixvo indoor.launch.py save_path:="$PWD/arena.map"
 
 - 实机需在独立终端启动已配置好 IP、时间同步和 CustomMsg 输出的 Livox ROS 2 驱动。当前机器使用官方消息定义构建了离线接口包，只支持收发和回放，不连接雷达。驱动终端应加载完整驱动的环境，避免离线同名包覆盖它。
 - 原始包回放时在启动命令加 `use_sim_time:=true`，另开终端加载相同环境并运行 `ros2 bag play <包目录> --clock`。如果录包已有 `/Odometry` 和 `/cloud_registered_body`，加 `frontend:=false` 避免双发布。每次回放时间归零时重新启动节点。
-- 接入已标定的外部 IMU 时加 `external_imu:=true`。可以保持 `use_wheels: false`。实测前确认方向、单位、时间戳及重力约定，建议静止起步。
+- 默认启用外置 IMU，需接入已标定的 M-G365。不使用外置 IMU 时加 `external_imu:=false global_odom_source:=eskf`。码盘可保持 `use_wheels: false`。实测前确认方向、单位、时间戳及重力约定，建议静止起步。
 - 无设备、无录包时，直接执行下一节的合成测试。测试会自己启动节点。
 
 ### 构建与测试
@@ -300,7 +302,7 @@ build/lixvo_node --ros-args --params-file config/indoor.yaml \
 
 `imu_to_body` 是行优先的 3×3 旋转矩阵。默认单位阵只适用于轴向一致、参考点重合的情况。当前外层 ESKF 假设局部坐标系 z 轴向上、初速度为零。IMU 安装存在明显杆臂时需先将加速度补偿到机体参考点。ESKF 使用位置、速度、姿态、陀螺和加计偏置共 15 维误差状态，保留约 2 s 历史，按观测时间插入并重放后续 IMU 和观测。超过 100 ms 的 IMU 间断会触发重新初始化。当前噪声是初始估计，需用实测创新和轨迹校准。
 
-启用外置 IMU 时还会并行发布 `/lixvo/local_opt`。它在约 2 秒固定时滞窗口中联合优化位姿、速度和 IMU 零偏。相邻 FAST-LIO 时刻之间使用外置 IMU 原始样本构造 Combined IMU 预积分因子，FAST-LIO 位姿因子使用 Huber 鲁棒核。旧状态通过线性化因子图的 Schur 补消元，生成保留位姿、速度和零偏完整联合协方差的边缘先验。ESKF 始终通过 `/lixvo/odom` 发布。参数 `global_odom_source` 默认为 `eskf`，设为 `local_opt` 后局部 ICP 与全局 GTSAM 图都使用固定时滞优化位姿。驾驶仿真可运行 `bash tools/drive.sh --map online --fusion eskf --global-odom local_opt`，CSV 中仍同时记录 `local`、`local_opt` 和 `global`，可用于比较两种全局图输入。`local_opt` 话题只输出优化位姿，速度和零偏仅保留在优化状态中。预积分噪声仍需根据 M-G365 实测数据校准。
+启用外置 IMU 时还会并行发布 `/lixvo/local_opt`。它在约 2 秒固定时滞窗口中联合优化位姿、速度和 IMU 零偏。相邻 FAST-LIO 时刻之间使用外置 IMU 原始样本构造 Combined IMU 预积分因子，FAST-LIO 位姿因子使用 Huber 鲁棒核。旧状态通过线性化因子图的 Schur 补消元，生成保留位姿、速度和零偏完整联合协方差的边缘先验。ESKF 始终通过 `/lixvo/odom` 发布。随项目提供的 YAML、launch 和驾驶脚本默认使用 `global_odom_source=local_opt`，局部 ICP 与全局 GTSAM 图都使用固定时滞优化位姿。直接启动节点且不加载参数文件时仍回退为 `eskf`。驾驶仿真可运行 `bash tools/drive.sh --map online --fusion eskf --global-odom local_opt`，CSV 中仍同时记录 `local`、`local_opt` 和 `global`，可用于比较两种全局图输入。`local_opt` 话题只输出优化位姿，速度和零偏仅保留在优化状态中。预积分噪声仍需根据 M-G365 实测数据校准。
 
 将来需要三轮码盘时，在 `config/indoor.yaml` 中设置 `use_wheels: true` 并开启外层 IMU。提供 `wheel_radii` 三项半径（米）、`wheel_sigma` 轮缘线速度标准差（m/s）和 `wheel_geometry` 九项行优先数据。测量轮位于机体 `(x,y)`，滚动方向为 `a`，对应行是 `[cos(a), sin(a), x*sin(a)-y*cos(a)]`。三行乘以 `[vx,vy,wz]` 得轮缘速度，允许横移。启动时检查满秩和条件数。只接受已落入 IMU 历史范围的轮速。未提供硬件几何时保持关闭。
 
@@ -419,7 +421,7 @@ bash tools/drive.sh --start red --check
 bash tools/drive.sh --start blue --check
 ```
 
-键盘仿真默认使用原双向绕场图 `ring45_both/ros_reference.map`。按起点选取预设的粗略 `map_from_odom_xyyaw_deg`，例如红侧 `[-3.75, 9.10, -90.0]`、蓝侧 `[3.45, 9.10, -90.0]`。运动过程中估计器只接收模拟点云、内置 IMU 和由此计算的里程计。真值用于显示和评分。加 `--blind` 跳过冷启动初值，可观察对称歧义。
+键盘仿真默认使用原双向绕场图 `ring45_both/ros_reference.map`。按起点选取预设的粗略 `map_from_odom_xyyaw_deg`，例如红侧 `[-3.75, 9.10, -90.0]`、蓝侧 `[3.45, 9.10, -90.0]`。运动过程中估计器接收模拟点云、内置 IMU、模拟 G365 和由此前端计算的里程计。真值用于显示和评分。加 `--blind` 跳过冷启动初值，可观察对称歧义。
 
 按住 `W` 到 `LANDING`，松开后红侧按 `A`、蓝侧按 `D` 转向场心约 90°，再按 `W` 进入一级平台。仿真采用沿地形运动的底盘模型，坡道高 0.60 m，水平长 3.50 m。能验证姿态、点云及定位，未模拟轮胎打滑与驱动力。
 

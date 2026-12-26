@@ -10,12 +10,13 @@ import numpy as np
 from field_route import LAP, moving_pose, route, survey
 
 
-def raw_run(model, data, beams, name, rng, phase, height, dest, body_to_sensor, roll, bidirectional):
+def raw_run(model, data, beams, name, rng, phase, height, dest, body_to_sensor, roll,
+            bidirectional, external_rng):
     # Render in world coordinates but emit both sensors in their tilted axes.
     # The Euclidean origin is the shared IMU and laser centre.
     n = 1000  # 5 ms per group at 200 kHz
     dist, ids = np.empty(n), np.empty(n, np.int32)
-    xyz, offsets, imu, truth, sizes = [], [], [], [], []
+    xyz, offsets, imu, external_imu, truth, sizes = [], [], [], [], [], []
     frames = int((2*LAP+11 if bidirectional else LAP+3)*10)
     normals = np.empty((n, 3))
     flat = []
@@ -25,9 +26,13 @@ def raw_run(model, data, beams, name, rng, phase, height, dest, body_to_sensor, 
         prev, nxt = moving_pose(name, t-.005, bidirectional), moving_pose(name, t+.005, bidirectional)
         ax, ay = ((prev+nxt-2*p)/.005**2)[:2]
         c, s = np.cos(p[2]), np.sin(p[2])
-        accel = np.array([c*ax+s*ay, -s*ax+c*ay, 9.81]) + rng.normal(0, .02, 3)
-        gyro = np.array([0., 0., (nxt[2]-prev[2])/.01]) + rng.normal(0, .002, 3)
-        imu.append(np.r_[body_to_sensor @ gyro, body_to_sensor @ accel])
+        accel = np.array([c*ax+s*ay, -s*ax+c*ay, 9.80665])
+        gyro = np.array([0., 0., (nxt[2]-prev[2])/.01])
+        # Independent noise at a shared sensor origin. G365 axes follow the chassis.
+        external_imu.append(np.r_[gyro + external_rng.normal(0, .002, 3),
+                                  accel + external_rng.normal(0, .02, 3)])
+        imu.append(np.r_[body_to_sensor @ (gyro + rng.normal(0, .002, 3)),
+                         body_to_sensor @ (accel + rng.normal(0, .02, 3))])
         truth.append(p)
         x, y, yaw = moving_pose(name, t+.0025, bidirectional)
         local = beams[(phase + i*n + np.arange(n)) % len(beams)]
@@ -43,7 +48,9 @@ def raw_run(model, data, beams, name, rng, phase, height, dest, body_to_sensor, 
     if np.max(np.linalg.norm(np.array(imu)[:, :3], axis=1)) > 2.:
         raise ValueError('unexpected gyro spike')
     np.savez(dest/(name+'_raw.npz'), xyz=np.vstack(xyz).astype('f4'), offsets=np.concatenate(offsets),
-             imu=imu, flat=np.array(flat).reshape(-1,20).sum(1), counts=np.array(sizes).reshape(-1,20).sum(1), roll=roll)
+             imu=imu, external_imu=external_imu, height=height,
+             flat=np.array(flat).reshape(-1,20).sum(1),
+             counts=np.array(sizes).reshape(-1,20).sum(1), roll=roll)
     np.savetxt(dest/(name+'_truth.csv'), truth, delimiter=',', header='x,y,yaw')
     print(name, 'raw scans ready', sum(sizes)//frames, 'points/frame, horizontal returns %.1f%%' % (100*sum(flat)/sum(sizes)), flush=True)
 
@@ -71,7 +78,9 @@ def generate(root, dest, height, frames, seed, roll, raw, bidirectional, raw_map
         phase = rng.integers(len(az))
         if raw or raw_map:
             if (name == 'mapping' and raw_map) or (name != 'mapping' and raw):
-                raw_run(model, data, beams, name, rng, phase, height, dest, body_to_sensor, roll, bidirectional and name == 'mapping')
+                raw_run(model, data, beams, name, rng, phase, height, dest, body_to_sensor,
+                        roll, bidirectional and name == 'mapping',
+                        np.random.default_rng(seed + k + 1_000_003))
             continue
         sizes = []
         with (dest/(name+'.bin')).open('wb') as f, (dest/(name+'.csv')).open('w') as truth:

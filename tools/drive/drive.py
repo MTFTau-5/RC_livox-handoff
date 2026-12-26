@@ -474,14 +474,16 @@ def main():
     parser.add_argument('--map-start', choices=STARTS,
                         help='recording zone for a renamed snapshot, independent of --start')
     parser.add_argument('--blind', action='store_true', help='omit the odometry origin for cold start')
-    parser.add_argument('--fusion', choices=('lio', 'eskf', 'wheels'), default='lio',
+    parser.add_argument('--fusion', choices=('lio', 'eskf', 'wheels'), default='eskf',
                         help='FAST-LIO2 alone, ESKF with simulated G365, or ESKF with G365 and encoders')
-    parser.add_argument('--global-odom', choices=('eskf', 'local_opt'), default='eskf',
-                        help='odometry source used by the global GTSAM graph')
+    parser.add_argument('--global-odom', choices=('eskf', 'local_opt'), default=None,
+                        help='global graph odometry (default: local_opt with IMU fusion, eskf with lio)')
     for name, help_text in SWITCHES.items():
         parser.add_argument('--'+name.replace('_', '-'), action=argparse.BooleanOptionalAction,
                             default=None, help=help_text)
     args = parser.parse_args()
+    if args.global_odom is None:
+        args.global_odom = 'eskf' if args.fusion == 'lio' else 'local_opt'
     switches = {k: getattr(args, k) for k in SWITCHES if getattr(args, k) is not None}
     if args.check_relocalization and args.map == 'online':
         parser.error('--check-relocalization requires an existing map')

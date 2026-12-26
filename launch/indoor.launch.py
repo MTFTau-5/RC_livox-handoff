@@ -11,16 +11,16 @@ from launch_ros.substitutions import FindPackageShare
 def generate_launch_description():
     config = FindPackageShare('rc_lixvo')
     use_sim = ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)
-    switches = {'local_icp_regularization': 'false', 'btc_coarse_registration': 'false',
-                'frontend_health': 'false', 'btc_adaptive_corners': 'true',
-                'loop_adaptive_covariance': 'false', 'loop_long_baseline_guard': 'false',
+    switches = {'local_icp_regularization': 'true', 'btc_coarse_registration': 'true',
+                'frontend_health': 'true', 'btc_adaptive_corners': 'true',
+                'loop_adaptive_covariance': 'true', 'loop_long_baseline_guard': 'true',
                 'btc_post_icp_inliers': 'true'}
     return LaunchDescription([
         *(DeclareLaunchArgument(name, default_value=value) for name, value in switches.items()),
         DeclareLaunchArgument('frontend', default_value='true'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
-        DeclareLaunchArgument('external_imu', default_value='false'),
-        DeclareLaunchArgument('global_odom_source', default_value='eskf'),
+        DeclareLaunchArgument('external_imu', default_value='true'),
+        DeclareLaunchArgument('global_odom_source', default_value='local_opt'),
         DeclareLaunchArgument('load_map', default_value=''),
         DeclareLaunchArgument('stable_map_path', default_value=''),
         DeclareLaunchArgument('save_path', default_value='lixvo.map'),

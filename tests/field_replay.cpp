@@ -95,12 +95,13 @@ int main(int argc, char **argv) try {
   WindowConfig window;
   if (argc > 8)
     window.width = std::stoi(argv[8]) * 1000000LL;
-  Slam build(cfg, {}, window);
+  const SlamOptions options{true, true, true, true};
+  Slam build(cfg, {}, window, true, options);
   replay(dir, "mapping", build);
   auto path = (dir / "reference.map").string();
   build.snapshot().save(path);
   for (auto name : {"north", "south", "east", "west"}) {
-    Slam session(Snapshot::load(path));
+    Slam session(Snapshot::load(path), {}, options);
     replay(dir, name, session);
   }
 } catch (std::exception &e) {

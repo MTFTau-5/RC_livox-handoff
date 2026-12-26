@@ -8,7 +8,7 @@ import numpy as np
 
 def compare(folder, executable):
     with (folder/'windows.csv').open('w', newline='') as f:
-        writer = csv.writer(f)
+        writer = csv.writer(f, lineterminator='\n')
         writer.writerow(['width_ms', 'start', 'first_s', 'mean_voxels', 'xy_rmse_m', 'xy_max_m', 'yaw_max_deg'])
         for ms in [600, 900, 1200]:
             run = folder/str(ms)

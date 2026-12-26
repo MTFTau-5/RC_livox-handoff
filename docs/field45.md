@@ -1,96 +1,132 @@
 # MID-360 前上倾 45° 绕中央高台定位仿真
 
-**建议在这个场地先沿中央高台顺、逆时针各建一圈图。** 单向地图仅在与建图同向的两条路线完成定位。双向地图在两组扫描相位和噪声下都完成了四次重定位。每次都重新启动 FAST-LIO2 与后端，加载同一份只读先验图，未给定位节点提供起点或航向。两组使用相同的四条路线，不能据此推算其他场地、起点或实机的成功率。
+**2026-12-26 重新运行。** 本轮使用当前 FAST-LIO2、模拟 G365、ESKF、Local Opt、BTC + SC++ 和全局 GTSAM iSAM2，从空图重新建图。两个 0.9 s 双向图查询批次均完成四方向盲重定位，单向图只完成北、东两条路线。建议为本场地采集双向地图。两组查询使用相同路线，尚不能确定其他起点或实机的成功率。
 
 ![双向建图投影、起步朝向、平面误差和水平回波比例](field45.png)
 
-左图灰色点云来自 FAST-LIO2 实际仿真建图后导出的 PLY。彩色线是底盘中心的真值轨迹。右上图比较雷达与 IMU 共同参考点的全局估计和同一参考点的真值，曲线从首次收到 `/lixvo/global` 开始。右下图统计有效回波中命中近水平表面的比例，判据为世界坐标下表面单位法向的 `|nz| > 0.995`，包含地面、台面和方块顶部。该比例不能直接换算为空地面积。
+左图灰色点云为本轮实际建图后导出的 PLY，彩色线为底盘中心真值轨迹。右上图为全局 XY 误差，从各路线首次全局输出开始统计。右下图为有效回波中命中近水平表面的比例，使用世界坐标下表面法向的 `|nz| > 0.995` 判据，包含地面、台面与方块顶部。
 
-## 仿真设置
+## 实验输入与算法
 
-- 读取 `~/lidar_and_robot/rc2027_field/field_with_objects.xml`、场地网格和 `catkin_ws/src/livox_laser_simulation/scan_mode/mid360.csv`。没有用现有 PCD，没有额外添加墙体、路标或障碍物。物块保持初始位置，未模拟车体自遮挡、其他车辆及多径。
-- 按 `rc_field_sim` 的 `set_tilt.sh` 和机器人模型中的偏航约定，采用横滚 45°、俯仰 0°、偏航 90°，雷达顶部轴朝车头前上方。激光与 IMU 同点，位于底盘中心前 0.15 m，离地 1.0 m，场地坐标 z 为 1.025 m。仿真中关闭在线外参估计并设雷达至内置 IMU 平移为零。实际设备的传感器间外参需要单独标定。
-- 车头沿底盘速度方向。转角为五次贝塞尔曲线，与直线连接处曲率为零。传感器位置随前置杆臂转动，IMU 加速度由该点的运动计算。航向连续展开，避免跨越 ±180° 时产生角速度尖峰。轨迹测试每 5 ms 检查车头与行进方向、闭合、场地边界和 0.4 m 方形底盘与主要障碍物的平面包络。该测试不包含轮胎或底盘动力学。
-- 单向建图从南侧向东出发，逆时针一圈 34.46 m，时长 46 s。双向建图在此基础上停车，用 5 s 原地掉头，再向前顺时针行驶一圈，合计 68.92 m、97 s。四条独立定位路线各 46 s、33.65 至 34.95 m，起点、四周偏移和转弯半径与建图路线有差异。每圈先静止 1 s，再平滑加速，末段减速停车。
-- 10 Hz 雷达每帧发出 20000 条射线，按 5 ms 分组计算运动畸变，保留逐点时间，过滤至 0.5 至 13 m，随机丢弃 10%，距离噪声标准差 2 cm。IMU 为 200 Hz，陀螺与加速度白噪声标准差分别为 0.002 rad/s 与 0.02 m/s²。码盘与独立外置 IMU 均关闭。
-- 以建图时首个传感器真值将地图坐标一次性变换到场地坐标，仅用于评分。没有对定位轨迹做事后最佳拟合。真值文件在每次回放节点退出后读取。局部误差相对该次启动坐标系计算。时间取仿真消息时间戳，包含初始化静止段。误差仅统计实际发布的样本，无输出单列。
+- 使用 `~/lidar_and_robot/rc2027_field/field_with_objects.xml`、场地网格和 MID-360 扫描模式。没有加载 PCD，没有额外添加墙体、路标或障碍物。物块保持初始位置，未模拟车辆遮挡、多径或振动。
+- 雷达向车头前上方倾斜 45°，安装旋转为横滚 45°、俯仰 0°、偏航 90°。传感器位于底盘中心前方 0.15 m、离地 1.0 m，世界坐标高度为 1.025 m。内置 IMU、雷达和模拟 G365 共用参考点。内置 IMU 使用倾斜雷达坐标轴，外置 IMU 使用水平车体坐标轴，二者噪声独立。实际设备应使用实测外参与杆臂。
+- 单向建图为 46 s、34.46 m。双向建图在停车后用 5 s 掉头，再向前沿反向路线行驶，总计 97 s、68.92 m。四条查询路线各 46 s、33.65–34.95 m，与建图路线的起点、偏移和转弯半径有差异。车头对准行进方向，起步静止 1 s，随后平滑加减速。路线覆盖中央高台四周，**本报告不包含上坡登台测试**。
+- 雷达为 10 Hz，每帧发出 20,000 条射线，按 5 ms 分组生成运动畸变，保留逐点时间。过滤距离为 0.5–13 m，随机丢点 10%，距离噪声标准差 2 cm。两路 IMU 均为 200 Hz，陀螺和加速度白噪声标准差为 0.002 rad/s 和 0.02 m/s²，重力为 9.80665 m/s²。未模拟码盘及 IMU 零偏漂移。
+- 当前默认使用 G365 与 FAST-LIO2 融合，ESKF 和 2 s 固定时滞 IMU 预积分 Local Opt 并行，全局图采用 Local Opt。局部 ICP 正则化、BTC 独立粗配准、自适应角点、ICP 后角点重算、前端诊断、回环自适应协方差和长基线保护全部开启。
+- 0.9 s 为主测试窗口，步长 0.3 s、体素 7 cm、最大累计平移 3 m、转角 1.05 rad，关键帧平移门限为 0.30 m。SC++ 高度偏移为 1.9 m，与物理安装高度独立。FAST-LIO2 保持 `point_filter_num: 3`，体素 0.15 m，第五近邻距离上限 0.30 m，关闭在线外参估计。
+- 单向与双向建图使用种子 2027，单向输入与双向输入首圈逐元素相同。首组查询种子为 2029，复测为 2039，各路线使用独立偏移，外置 IMU 的随机种子再加 1,000,003。单向图、双向图、600 ms 与 1200 ms 组复用完全相同的首组查询原始输入。
 
-## 定位结果
+## 评分口径
 
-下表对应 0.9 s 窗口、0.3 s 步长，保持 `config/indoor.yaml` 配置。第一组原始扫描种子为 2029，复测为 2039。建图种子为 2027，每条路线使用独立偏移。SC++ 高度偏移沿用 1.9 m，仿真雷达物理离地高度为 1.0 m，两者是独立参数。前端保留 `point_filter_num: 3`。
+每次查询独立重启 FAST-LIO2 和后端，地图只读加载，**不给起点、航向或 `map_from_odom` 先验**。建图起点真值只在节点退出后用于评分，将地图坐标一次性转到场地坐标。定位轨迹没有事后最佳拟合。局部输出相对各次启动坐标评分。
 
-| 起点与前进方向 | 单向图首次定位 | 双向图首次定位 | 双向图平面 RMSE | 最大平面误差 | 航向 RMSE | 复测首次定位 | 复测平面 RMSE |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 北，逆时针 | 3.50 s | 3.50 s | 15.36 cm | 30.60 cm | 1.93° | 3.20 s | 11.14 cm |
-| 南，顺时针 | 无输出 | 3.60 s | 4.14 cm | 7.23 cm | 0.29° | 3.30 s | 4.16 cm |
-| 东，逆时针 | 3.60 s | 3.60 s | 6.05 cm | 15.88 cm | 0.97° | 4.20 s | 7.34 cm |
-| 西，顺时针 | 无输出 | 7.40 s | 5.29 cm | 10.93 cm | 0.50° | 3.00 s | 5.33 cm |
+对每路所有实际发布样本统计 XY 欧氏距离、绝对高度误差和绝对航向误差。中位数包含整条已发布轨迹，不排除转弯、回环跳变或峰值。未定位阶段没有全局输出，单独报告首次定位时间与无输出路线。融合后输出约为 200 Hz，后端子图仍约为 3.33 Hz，样本数增加不代表独立激光约束数量增加。
 
-[逐次统计 CSV](field45.csv) 包含输出数量、局部误差、全局误差和航向峰值。单向图与双向图对比复用相同的查询点云和 IMU。双向地图有 150 个关键帧，导出 47767 个点。首组查询平均每帧保留 3461 至 3691 个点，近水平回波占 64.75% 至 67.00%，个别帧超过 91%。北侧起步的首组最大误差发生在约 28.1 s，位置接近东南角。仅凭这些数据不能把误差归因于空地。
+旧报告使用未接外置 IMU 的流程，前端和后端配置也有变化。本轮整体重新运行，不能把新旧数值差异归因于某一个模块。
 
-## 积分窗口
+## 四方向盲重定位
 
-固定步长 0.3 s、7 cm 体素和相同的首组原始数据，每种窗口都单独启动 FAST-LIO2，双向建图，再跑四条定位路线。表中的平均值给各圈相同权重，最后两列取所有有效全局输出中的峰值。
+下表全部使用 0.9 s 窗口。时间单位为秒，XY 误差单位为厘米。复测沿用首组的同一份双向地图，只更换查询扫描相位及测量噪声。
 
-| 窗口上限 | 完成定位 | 首次定位中位数 | 最慢首次定位 | 各圈平面 RMSE 均值 | 最大平面误差 | 最大航向误差 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.6 s | 4/4 | 2.65 s | 8.59 s | 7.03 cm | 26.80 cm | 7.52° |
-| 0.9 s | 4/4 | 3.60 s | 7.40 s | 7.71 cm | 30.60 cm | 3.57° |
-| 1.2 s | 4/4 | 5.80 s | 10.10 s | 13.70 cm | 25.72 cm | 3.35° |
+| 起点与方向 | 单向图首次定位 | 双向图首次定位 | 双向 XY 中位数 | 双向 XY RMSE | 双向 XY 最大 | 复测首次定位 | 复测 XY 中位数 | 复测 XY RMSE |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 北，逆时针 | 2.70 | 2.70 | 4.05 | 4.56 | 9.44 | 3.00 | 4.93 | 6.23 |
+| 南，顺时针 | 无输出 | 2.70 | 6.70 | 6.93 | 13.90 | 3.50 | 7.28 | 7.63 |
+| 东，逆时针 | 5.38 | 5.38 | 4.97 | 5.92 | 12.31 | 4.20 | 5.17 | 6.70 |
+| 西，顺时针 | 无输出 | 2.30 | 6.58 | 7.24 | 13.78 | 4.40 | 6.69 | 7.07 |
 
-目前保留 0.9 s。它在这组测试中最慢的首次定位时间最短。0.6 s 的平均平面误差略低，南侧却出现较大的航向峰值。同一输入多次经过 ROS 前端时，部分局部里程计也有差异，特别是 0.6 s 组南侧的局部航向峰值达到 8.38°。这组试验无法单独确定窗口对误差的因果影响。1.2 s 在南、西起步时误差较高。没有因空地多而放宽几何验证。
+首组双向图的其余误差如下。高度单位为厘米，航向单位为度。
 
-[另一次离线窗口对比](field45_windows.csv) 固定去畸变点云和人为加入漂移的里程计，独立调用 C++ 后端。0.6、0.9、1.2 s 时每张子图平均约有 4627、5558、6338 个体素。离线样本以固定速度起步，评估用于比较进入后端的点数和匹配情况。上表全部采用原始消息回放。
+| 起点与方向 | 全局样本数 | XY 最小 | XY 平均 | XY P95 | 高度中位数 | 航向中位数 |
+|---|---:|---:|---:|---:|---:|---:|
+| 北，逆时针 | 8660 | 1.11 | 4.26 | 7.37 | 1.49 | 0.146 |
+| 南，顺时针 | 8660 | 1.80 | 6.69 | 9.33 | 2.78 | 0.194 |
+| 东，逆时针 | 8125 | 1.82 | 5.52 | 9.25 | 1.61 | 0.155 |
+| 西，顺时针 | 8740 | 0.57 | 6.51 | 11.49 | 2.83 | 0.171 |
+
+同一批首组查询的三路 XY 中位数如下，单位为厘米。各路使用自身全部有效输出，启动时间不同，逐路样本数量见详细 CSV。
+
+| 起点与方向 | ESKF | Local Opt | Global |
+|---|---:|---:|---:|
+| 北，逆时针 | 9.41 | 9.42 | 4.05 |
+| 南，顺时针 | 11.70 | 11.73 | 6.70 |
+| 东，逆时针 | 4.64 | 4.69 | 4.97 |
+| 西，顺时针 | 8.15 | 8.13 | 6.58 |
+
+[逐次全局统计](field45.csv) 包含最小、平均、中位数、P95、RMSE、峰值及首次定位时间。[三路完整统计](field45_outputs.csv) 包含 ESKF、Local Opt、Global 的样本数、时段、最大输出间隔和位置、航向、高度误差。
+
+本轮双向图有 151 个关键帧、251 个因子、606 条稳定三角形轨迹，导出 49,998 个点。建图时新加 4 条回环，其中 3 条触发长基线方向保护。首组四次查询新加 50 条回环，其中 8 条角点分布不足，触发自适应协方差。角点重算后的支持依赖 ICP 解，不能把这些回环都视作独立 BTC 定位。
+
+首组查询平均每帧保留 3,461–3,691 个回波，近水平回波占比为 64.75%–67.00%，个别帧超过 91%。这是回波比例，不能直接换算为空地面积或单独解释定位误差。
+
+## 积分窗口复测
+
+每组分别重新运行 FAST-LIO2、双向建图与四条盲重定位路线，保持其他配置和原始输入相同。首次定位中位数对四条路线取值，平面 RMSE 均值给各路线相同权重，峰值取该组所有已发布全局样本。
+
+| 窗口上限 | 完成定位 | 首次定位中位数 | 最慢首次定位 | 四圈 XY RMSE 均值 | XY 最大误差 | 航向最大误差 |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.6 s | 4/4 | 2.30 s | 3.77 s | 5.49 cm | 13.53 cm | 1.31° |
+| 0.9 s | 4/4 | 2.70 s | 5.38 s | 6.16 cm | 13.90 cm | 0.73° |
+| 1.2 s | 4/4 | 3.49 s | 3.90 s | 5.29 cm | 12.47 cm | 0.91° |
+
+本轮保留既有 0.9 s 默认配置。窗口组只使用首组查询噪声，需在第二组噪声和其他路线复测后再决定是否更换默认值。不同 ROS 回放的调度和前端数值状态仍可能有差异，这些结果不能单独确立窗口长度对误差的因果关系。
+
+[离线窗口统计](field45_windows.csv) 也已重跑。该组直接输入理想去畸变点云与人为漂移里程计，开启当前回环权重开关和局部 ICP，独立构建 0.6、0.9、1.2 s 地图。它没有运行 FAST-LIO2 或外置 IMU 融合，不能与上述原始消息回放精度混合比较。
 
 ## 复现
 
-先按[主 README](../README.md) 完成 ROS 2、官方 FAST-LIO2、消息包及本项目 Release 构建。在项目根目录执行。生成器使用当前 Python 环境中的 MuJoCo 3.17.0 和 NumPy 2.2.5。ROS 脚本使用系统 Python、NumPy、Matplotlib 和 Noto CJK 字体。生成、回放默认只写入项目内的输出目录。
+本轮输出目录为 `build/field/refresh_20261226`，保留原始 NPZ、真值、三路 CSV、运行日志、配置副本、源码差异和输入配置清单。旧实验目录保持不变。先按[主 README](../README.md) 构建当前 Release 版本和官方 FAST-LIO2。仿真生成器使用 MuJoCo 3.17.0、NumPy 2.2.5，ROS 与绘图使用系统 Python、NumPy、Matplotlib 和 Noto CJK 字体。
 
-```sh
-source /opt/ros/jazzy/setup.zsh
-source build/frontend/install/setup.zsh
+以下命令在项目根目录的 bash 中执行，使用一个新输出目录。`sim` 指向已安装 MuJoCo 和 NumPy 的 Python；本机可使用 `~/miniconda3/envs/Tuna/bin/python3`。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source build/frontend/install/setup.bash
 ctest --test-dir build --output-on-failure
-python3 -m venv build/field-env
-build/field-env/bin/python -m pip install mujoco==3.17.0 numpy==2.2.5
-sim=build/field-env/bin/python
-single=build/field/demo_single
-both=build/field/demo_both
-repeat=build/field/demo_repeat
-short=build/field/demo_600
-long=build/field/demo_1200
+sim=python3
+run=build/field/reproduce_field45
+single="$run/single"
+both="$run/both"
+repeat="$run/repeat"
+short="$run/short"
+long="$run/long"
 
-# 独立生成单向建图、双向建图和四条定位路线
-$sim tests/field_scans.py --out "$single" --raw-map --seed 2027
-$sim tests/field_scans.py --out "$both" --raw-map --bidirectional --seed 2027
-$sim tests/field_scans.py --out "$both" --raw --seed 2029
+# 重新生成带独立 G365 噪声的两张地图与两组查询输入
+"$sim" tests/field_scans.py --out "$single" --raw-map --seed 2027
+"$sim" tests/field_scans.py --out "$both" --raw-map --bidirectional --seed 2027
+"$sim" tests/field_scans.py --out "$both" --raw --seed 2029
+"$sim" tests/field_scans.py --out "$repeat" --raw --seed 2039
 cp "$both"/{north,south,east,west}_{raw.npz,truth.csv} "$single/"
-/usr/bin/python3 tests/field_ros.py "$single" --build-map
-/usr/bin/python3 tests/field_ros.py "$both" --build-map
+
+# 每次查询都从零启动前端，不提供位置或航向先验
+/usr/bin/python3 tests/field_ros.py "$single" --build-map --domain 150
+/usr/bin/python3 tests/field_ros.py "$both" --build-map --domain 150
 build/lixvo_map export "$both/ros_reference.map" "$both/ros_reference.ply"
-
-# 保持双向地图不变，换一组扫描相位和测量噪声
-$sim tests/field_scans.py --out "$repeat" --raw --seed 2039
 cp "$both"/{ros_reference.map,mapping_truth.csv} "$repeat/"
-/usr/bin/python3 tests/field_ros.py "$repeat" --ros-map
+/usr/bin/python3 tests/field_ros.py "$repeat" --ros-map --domain 150
 
-# 改积分窗口需要重新建图。加载地图时使用其中保存的窗口配置
+# 两种窗口使用相同的原始数据，分别重建地图
 mkdir -p "$short" "$long"
 cp "$both"/*_{raw.npz,truth.csv} "$short/"
 cp "$both"/*_{raw.npz,truth.csv} "$long/"
-/usr/bin/python3 tests/field_ros.py "$short" --build-map --window-ms 600
-/usr/bin/python3 tests/field_ros.py "$long" --build-map --window-ms 1200
-/usr/bin/python3 tests/field_report.py "$both" --single "$single" --repeat "$repeat" \
-  --short "$short" --long "$long" --out build/field/demo_report
+/usr/bin/python3 tests/field_ros.py "$short" --build-map --window-ms 600 --domain 150
+/usr/bin/python3 tests/field_ros.py "$long" --build-map --window-ms 1200 --domain 150
+MPLCONFIGDIR=/tmp/lixvo-field45-matplotlib /usr/bin/python3 tests/field_report.py "$both" \
+  --single "$single" --repeat "$repeat" --short "$short" --long "$long" \
+  --out "$run/report"
 
-# 离线窗口对比使用独立的模拟里程计，生成不同的地图文件
-$sim tests/field_scans.py --out build/field/demo_offline --bidirectional --seed 2027
-/usr/bin/python3 tests/field_windows.py build/field/demo_offline
+# 独立离线窗口实验，输入包含人为里程计漂移
+"$sim" tests/field_scans.py --out "$run/offline" --bidirectional --seed 2027
+/usr/bin/python3 tests/field_windows.py "$run/offline"
 ```
 
-本次生成的双向图为 `build/field/ring45_both/ros_reference.map`，可视化为同目录 `ros_reference.ply`。地图坐标原点是建图初始传感器位置，对应场地 `(0.15, -5.10)` m，初始航向沿场地 +X。重新启动定位可运行下列命令，原始回放在本机 ROS 2 域 105 至 108 中依次进行，无需另开 launch。
+新回放脚本要求原始 NPZ 含 `external_imu` 与 `height`，旧 NPZ 需重新生成。运行时按消息时间至多实时发送数据，保留完整逐点时间，退出节点后才读取真值评分。若并行回放，使用互不重叠的 ROS 域段；本轮分别使用 150–154 和 160–164。
 
-```sh
-/usr/bin/python3 tests/field_ros.py build/field/ring45_both --ros-map
+本轮双向地图位于 `build/field/refresh_20261226/both/ros_reference.map`。可再次盲回放四条路线，或在键盘仿真中加载并提供驾驶脚本的默认粗略起点先验。
+
+```bash
+/usr/bin/python3 tests/field_ros.py build/field/refresh_20261226/both --ros-map --domain 150
+bash tools/drive.sh --map "$PWD/build/field/refresh_20261226/both/ros_reference.map" --start east
 ```
 
-同目录的每条路线都有 `*_raw.npz`、`*_truth.csv`、`*_local.csv`、`*_global.csv` 和 `*_ros.log`。再次运行会更新回放日志和位姿 CSV。原始数据使用仿真同点外参，实机运行前需按设备核对安装方位、雷达至 IMU 外参和时间同步。
+每条路线均保存 `*_raw.npz`、`*_truth.csv`、`*_local.csv`、`*_local_opt.csv`、`*_global.csv` 和 `*_ros.log`。再次运行会更新对应的位姿 CSV 与日志。真实机器人仍需核对外参、时间同步与 G365 噪声，并在包含动态目标和振动的环境中复测。
